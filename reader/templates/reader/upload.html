@@ -68,6 +68,29 @@
 </div>
 {% endif %}
 
+{% if unfinished %}
+<div class="recent">
+  <h2>Unfinished</h2>
+  <ul class="recent-list">
+    {% for book in unfinished %}
+    <li>
+      <span>
+        <a href="{% url 'reader:progress' book.content_hash %}">{{ book.title }}</a>
+        {% if book.error_message %}<br><span class="recent-meta">{{ book.error_message|truncatechars:160 }}</span>{% endif %}
+      </span>
+      <span class="recent-meta">
+        <a href="{% url 'reader:progress' book.content_hash %}">Resume</a>
+        <form method="post" action="{% url 'reader:delete' book.content_hash %}" style="margin:0" onsubmit="return confirm('Delete \u201c{{ book.title|escapejs }}\u201d?')">
+          {% csrf_token %}
+          <button type="submit" class="btn-delete">Delete</button>
+        </form>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
 {% if recent_books %}
 <div class="recent">
   <h2>Recent recordings</h2>

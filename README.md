@@ -97,6 +97,8 @@ python manage.py migrate
 python manage.py runserver
 ```
 
+Once every chapter is compiled, the listen page's **Download M4B** builds one audiobook file with chapter markers (needs `ffmpeg`/`ffprobe`). The upload page also lists failed or unstarted books under **Unfinished**, with a Resume link.
+
 Processing and compiling run as background jobs inside the server process, so you can
 close the tab and come back; running jobs are listed on the upload page. Use
 `python manage.py runserver --noreload` while jobs are running, because the autoreloader

@@ -888,3 +888,48 @@ class M4bViewsTest(TestCase):
         (self.out_dir / "compiled" / "full.mp3").write_bytes(b"x")
         body = self.client.get(reverse("reader:listen_book", args=[self.hash])).content.decode()
         self.assertIn(reverse("reader:m4b", args=[self.hash]), body)
+
+
+class UnfinishedBooksTest(TestCase):
+    """Failed or never-started books are listed on the upload page so they can be resumed."""
+
+    def _book(self, name, status, error=""):
+        return ProcessedBook.objects.create(
+            content_hash=compute_hash(f"unfinished {self._testMethodName} {name}"),
+            title=name, status=status, error_message=error, output_path="x",
+        )
+
+    def _unfinished(self):
+        return self.client.get(reverse("reader:upload")).context["unfinished"]
+
+    def test_upload_page_lists_failed_and_pending_books_with_error(self):
+        failed = self._book("Failed Book", "failed", error="OpenAI exploded")
+        pending = self._book("Pending Book", "pending")
+        self._book("Done Book", "done")
+        listed = self._unfinished()
+        self.assertCountEqual([b.pk for b in listed], [failed.pk, pending.pk])
+        response = self.client.get(reverse("reader:upload"))
+        self.assertContains(response, "OpenAI exploded")
+        self.assertContains(response, reverse("reader:progress", args=[failed.content_hash]))
+
+    def test_book_with_a_running_job_is_not_listed_as_unfinished(self):
+        book = self._book("Busy Book", "processing")
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with self.settings(JOBS_INLINE=False):
+            job = jobs.start(("process", book.content_hash), lambda: iter([gate.wait(5) and sse("done")]))
+            self.assertEqual(self._unfinished(), [])
+            gate.set()
+            import time
+            deadline = time.monotonic() + 5
+            while not job.finished and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+    def test_processing_book_with_no_job_is_listed(self):
+        # The server restarted mid-run and startup has not (or could not) released the claim.
+        book = self._book("Orphan Book", "processing")
+        self.assertEqual([b.pk for b in self._unfinished()], [book.pk])
+
+    def test_done_books_are_not_listed_as_unfinished(self):
+        self._book("Done Book", "done")
+        self.assertEqual(self._unfinished(), [])

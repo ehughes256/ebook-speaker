@@ -94,11 +94,19 @@ def _running_jobs():
     return rows
 
 
+def _unfinished_books():
+    """Books that are not done and have no live job: failed, never started, or orphaned."""
+    running = {job.key[1] for job in jobs.active()}
+    books = ProcessedBook.objects.exclude(status="done").order_by("-created_at")
+    return [b for b in books if b.content_hash not in running]
+
+
 def upload_view(request):
     recent_books = ProcessedBook.objects.filter(status="done").order_by("-created_at")[:10]
     return render(request, "reader/upload.html", {
         "recent_books": recent_books,
         "running": _running_jobs(),
+        "unfinished": _unfinished_books(),
     })
 
 
