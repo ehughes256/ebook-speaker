@@ -71,9 +71,34 @@ def _has_audio(out_dir, chapter_index, total_chapters):
     return (chapter_dir_path(out_dir, chapter_index, total_chapters) / "compiled" / "full.mp3").exists()
 
 
+def _running_jobs():
+    """Unfinished jobs as {"title", "kind", "url"} rows, for the upload page's "In progress"."""
+    active = jobs.active()
+    titles = dict(
+        ProcessedBook.objects.filter(content_hash__in={j.key[1] for j in active})
+        .values_list("content_hash", "title")
+    )
+    rows = []
+    for job in active:
+        kind, content_hash, *rest = job.key
+        if content_hash not in titles:
+            continue
+        if kind == "process":
+            url = reverse("reader:progress", args=[content_hash])
+        elif rest[0] is None:
+            url = reverse("reader:compile", args=[content_hash])
+        else:
+            url = reverse("reader:compile_chapter", args=[content_hash, rest[0]])
+        rows.append({"title": titles[content_hash], "kind": kind, "url": url})
+    return rows
+
+
 def upload_view(request):
     recent_books = ProcessedBook.objects.filter(status="done").order_by("-created_at")[:10]
-    return render(request, "reader/upload.html", {"recent_books": recent_books})
+    return render(request, "reader/upload.html", {
+        "recent_books": recent_books,
+        "running": _running_jobs(),
+    })
 
 
 def cover_view(request, content_hash):
@@ -358,6 +383,9 @@ def delete_view(request, content_hash):
     if request.method != "POST":
         return HttpResponseBadRequest("POST required")
     validate_content_hash(content_hash)
+    if jobs.is_active_for(content_hash):
+        # A running thread would keep writing into a deleted directory.
+        return HttpResponseBadRequest("A job is running for this book.")
     book = get_object_or_404(ProcessedBook, content_hash=content_hash)
     book.delete()
     out_dir = book_output_dir(content_hash)

@@ -54,6 +54,20 @@
   <button type="submit" class="btn-submit">Analyze &amp; Annotate</button>
 </form>
 
+{% if running %}
+<div class="recent">
+  <h2>In progress</h2>
+  <ul class="recent-list">
+    {% for job in running %}
+    <li>
+      <a href="{{ job.url }}">{{ job.title }}</a>
+      <span class="recent-meta">{% if job.kind == "process" %}processing{% else %}compiling{% endif %}</span>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
 {% if recent_books %}
 <div class="recent">
   <h2>Recent recordings</h2>

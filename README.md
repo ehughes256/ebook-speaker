@@ -97,6 +97,12 @@ python manage.py migrate
 python manage.py runserver
 ```
 
+Processing and compiling run as background jobs inside the server process, so you can
+close the tab and come back; running jobs are listed on the upload page. Use
+`python manage.py runserver --noreload` while jobs are running, because the autoreloader
+restarts the server on every saved code change and that kills them. A job also does not
+survive a server restart: start it again and it resumes from the files already written.
+
 GPU-only dependencies are **not** in `requirements.txt` — install them on the target
 machine:
 

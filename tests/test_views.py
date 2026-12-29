@@ -762,3 +762,58 @@ class CompileAllJobTest(TestCase):
             self._load_page()
         self.assertEqual(calls, [None])
         self.assertIsNotNone(jobs.get(("compile", self.hash, None)))
+
+
+class RunningJobsTest(TestCase):
+    """Running jobs are listed on the upload page and protect their book from deletion."""
+
+    def setUp(self):
+        self.hash = compute_hash(f"running jobs {self._testMethodName}")
+        self.book = ProcessedBook.objects.create(
+            content_hash=self.hash, title="Running Book", status="processing", output_path="x",
+        )
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)  # never leave a job blocked behind a failed test
+        override = self.settings(JOBS_INLINE=False)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def _gated(self):
+        def factory():
+            yield sse("parsing")
+            self.gate.wait(5)
+            yield sse("done")
+        return factory
+
+    def _finish(self, job):
+        import time
+        self.gate.set()
+        deadline = time.monotonic() + 5
+        while not job.finished and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(job.finished)
+
+    def test_upload_page_lists_running_jobs(self):
+        process = jobs.start(("process", self.hash), self._gated())
+        compile_job = jobs.start(("compile", self.hash, None), self._gated(), queued=True)
+        running = self.client.get(reverse("reader:upload")).context["running"]
+        self.assertCountEqual(
+            [(r["kind"], r["title"], r["url"]) for r in running],
+            [
+                ("process", "Running Book", reverse("reader:progress", args=[self.hash])),
+                ("compile", "Running Book", reverse("reader:compile", args=[self.hash])),
+            ],
+        )
+        self._finish(process)
+        self._finish(compile_job)
+        self.assertEqual(self.client.get(reverse("reader:upload")).context["running"], [])
+
+    def test_delete_is_refused_while_a_job_runs(self):
+        job = jobs.start(("process", self.hash), self._gated())
+        response = self.client.post(reverse("reader:delete", args=[self.hash]))
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(ProcessedBook.objects.filter(pk=self.book.pk).exists())
+        self._finish(job)
+        response = self.client.post(reverse("reader:delete", args=[self.hash]))
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProcessedBook.objects.filter(pk=self.book.pk).exists())

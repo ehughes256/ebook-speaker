@@ -65,6 +65,18 @@ compile the whole book into a single multi-voice MP3 audiobook. Output is
 content-addressed by SHA-256, so re-uploading the same content is an instant cache hit
 and interrupted runs resume.
 
+### Background jobs (`reader/jobs.py`)
+
+`stream_view`, `compile_stream_view` and `compile_all_view` don't run the pipeline in the
+request: they `jobs.start` it on a thread (compiles on one FIFO worker, so one at a time)
+and return `jobs.follow(job)`, which replays the job's recorded events and then follows
+it. Closing the tab ends only the follower. Jobs are in-memory and per-process: they die
+with the server (run `runserver --noreload` while jobs run), and finished jobs are kept
+`jobs.RETENTION` seconds. A process job only attaches to an unfinished job; a compile job
+also attaches to one finished within `RETENTION`. `delete_view` refuses while a job runs,
+and `upload_view` lists running jobs. Tests run jobs inline (`JOBS_INLINE`, set in
+`tests/conftest.py`); thread behaviour is tested with it switched off.
+
 ### Request flow
 
 1. **Upload** (`/`) → POST to `/process/` → computes SHA-256 of normalized text →
