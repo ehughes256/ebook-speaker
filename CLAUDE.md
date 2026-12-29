@@ -149,8 +149,8 @@ description built by `build_instruct`). ElevenLabs returns MP3, converted to WAV
 
 `run_compile()` (a separate SSE generator, triggered from results) parses `annotated.txt`
 into per-line segments, synthesizes each line in the matching character's cloned voice
-using **Chatterbox TTS** (`get_chatterbox_model`, CUDA; mood maps to an `exaggeration`
-value), converts to MP3 in batches, and concatenates into `compiled/full.mp3` with
+using **Chatterbox TTS** (`get_chatterbox_model`, CUDA; Turbo by default, see
+`CHATTERBOX_MODEL`; with `original`, mood maps to an `exaggeration` value), converts to MP3 in batches, and concatenates into `compiled/full.mp3` with
 `ffmpeg`. Missing character voices fall back to the narrator voice.
 
 Segments are synthesized **grouped by voice**, not in reading order: Chatterbox has to
@@ -236,6 +236,7 @@ second copy of the rule silently breaks whichever side is stale.
 - `OPENAI_API_KEY` — used by `reader/llm.py` (required)
 - `OPENAI_MODEL` — defaults to `gpt-5.4-mini`
 - `ELEVENLABS_API_KEY` — used by `reader/tts.py` (required to load; empty forces Qwen fallback)
+- `CHATTERBOX_MODEL` — `turbo` (default) or `original`; the narration/cloning model `get_chatterbox_model` loads. Turbo is ~2x faster on the RTX A2000 but ignores `exaggeration`, so mood tags have no effect, and it rejects reference clips of 5s or less (a clear per-line error). `original` honors mood
 - `DB_ENGINE` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_HOST` / `DB_PORT` — PostgreSQL connection
 - `DEBUG` — defaults to **`False`**; set `DEBUG=True` in `.env` for local dev
 - `SECRET_KEY` — required when `DEBUG` is `False` (raises `ImproperlyConfigured` if unset); a throwaway dev fallback is used only when `DEBUG=True`

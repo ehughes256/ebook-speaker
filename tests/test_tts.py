@@ -422,3 +422,76 @@ def test_prepare_voice_reloads_when_the_reference_file_is_rewritten(tmp_path, _n
     os.utime(wav, ns=(1, 1))
     tts_module._prepare_voice(model, wav)
     assert model.prepare_conditionals.call_count == 2
+
+
+# --- Chatterbox Turbo vs original (CHATTERBOX_MODEL) ---
+
+@pytest.fixture(autouse=True)
+def _original_chatterbox(settings):
+    """Existing tests exercise the original model; Turbo tests opt in explicitly."""
+    settings.CHATTERBOX_MODEL = "original"
+
+
+def _wav(path, seconds):
+    import soundfile as sf
+    sf.write(str(path), np.zeros(int(16000 * seconds), dtype=np.float32), 16000)
+    return path
+
+
+def test_get_chatterbox_model_loads_turbo_when_configured(settings):
+    import reader.tts as tts_module
+    settings.CHATTERBOX_MODEL = "turbo"
+    mock_instance = MagicMock()
+    original = tts_module._chatterbox_model
+    tts_module._chatterbox_model = None
+    try:
+        with patch.dict("sys.modules", {
+            "chatterbox": MagicMock(),
+            "chatterbox.tts_turbo": MagicMock(**{
+                "ChatterboxTurboTTS.from_pretrained.return_value": mock_instance
+            }),
+        }):
+            assert tts_module.get_chatterbox_model() is mock_instance
+    finally:
+        tts_module._chatterbox_model = original
+
+
+def test_get_chatterbox_model_rejects_unknown_setting(settings):
+    import reader.tts as tts_module
+    settings.CHATTERBOX_MODEL = "bogus"
+    original = tts_module._chatterbox_model
+    tts_module._chatterbox_model = None
+    try:
+        with pytest.raises(ValueError, match="CHATTERBOX_MODEL"):
+            tts_module.get_chatterbox_model()
+    finally:
+        tts_module._chatterbox_model = original
+
+
+def test_synthesize_line_omits_exaggeration_for_turbo(tmp_path, settings, _no_voice_loaded):
+    torch = pytest.importorskip("torch", reason="torch not installed")
+    settings.CHATTERBOX_MODEL = "turbo"
+    mock_model = _mock_chatterbox(torch)
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        synthesize_line("Hello world.", _wav(tmp_path / "n.wav", 6), exaggeration=0.9)
+    # Turbo ignores exaggeration and logs a warning when it is passed.
+    mock_model.generate.assert_called_once_with("Hello world.")
+
+
+def test_turbo_rejects_a_reference_clip_of_five_seconds_or_less(tmp_path, settings, _no_voice_loaded):
+    import reader.tts as tts_module
+    settings.CHATTERBOX_MODEL = "turbo"
+    mock_model = MagicMock()
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        with pytest.raises(ValueError, match="longer than 5 seconds"):
+            synthesize_line("Hi.", _wav(tmp_path / "short.wav", 3))
+    mock_model.prepare_conditionals.assert_not_called()
+    assert tts_module._chatterbox_ref_wav is None
+
+
+def test_original_model_accepts_short_reference_clips(tmp_path, _no_voice_loaded):
+    torch = pytest.importorskip("torch", reason="torch not installed")
+    mock_model = _mock_chatterbox(torch)
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        synthesize_line("Hi.", _wav(tmp_path / "short.wav", 1))
+    mock_model.prepare_conditionals.assert_called_once()
