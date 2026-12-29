@@ -16,6 +16,7 @@ from reader.ingestion import (
     compute_hash, normalize_input, split_text_chapters, split_epub_chapters,
     extract_epub_cover, fetch_openlibrary_cover, save_cover,
 )
+from reader import jobs
 from reader.models import ProcessedBook
 from reader.output import (
     chapter_dir_path, ensure_output_dir, load_chapters, read_annotated, read_speakers,
@@ -262,6 +263,44 @@ def _claim_for_processing(content_hash):
     ).update(status="processing", updated_at=now)
 
 
+def _process_events(content_hash, pipeline_gen):
+    """Yield the pipeline's events while keeping the book's claim alive, and record the
+    final status. Runs on a job thread, so a closed browser tab cannot interrupt it."""
+    success = True
+    error_message = ""
+    finished = False
+    last_heartbeat = time.monotonic()
+    try:
+        for event in pipeline_gen:
+            yield event
+            if event.startswith("data: error"):
+                success = False
+                error_message = event[len("data: error"):].strip()
+            # Signal liveness so this claim is not mistaken for an abandoned one.
+            if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL.total_seconds():
+                ProcessedBook.objects.filter(content_hash=content_hash).update(
+                    updated_at=timezone.now()
+                )
+                last_heartbeat = time.monotonic()
+        finished = True
+    except Exception as exc:
+        finished = True
+        success = False
+        error_message = str(exc)
+        logger.exception("pipeline raised for %s", content_hash)
+        yield sse(f"error {exc}")
+    finally:
+        # Reached without `finished` only if the generator is closed from outside.
+        if not finished:
+            success = False
+            error_message = "Interrupted before the run finished."
+        update_fields = {"status": "done" if success else "failed", "updated_at": timezone.now()}
+        if not success:
+            # error_message is a TextField; guard against absurdly long values.
+            update_fields["error_message"] = error_message[:5000]
+        ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
+
+
 def stream_view(request, content_hash):
     validate_content_hash(content_hash)
     logger.debug("stream_view called for %s", content_hash)
@@ -273,6 +312,12 @@ def stream_view(request, content_hash):
         def _done():
             yield sse("done")
         return _event_stream_response(_done())
+
+    # A finished job is ignored: the book's status is the truth, and following a stale
+    # failed run would block a retry.
+    running = jobs.get(("process", content_hash))
+    if running is not None and not running.finished:
+        return _event_stream_response(jobs.follow(running))
 
     out_dir = book_output_dir(content_hash)
     raw_path = out_dir / "raw.txt"
@@ -287,6 +332,10 @@ def stream_view(request, content_hash):
     # rather than leaving the user permanently locked out of their own book.
     if _claim_for_processing(content_hash) == 0:
         logger.debug("stream_view could not claim %s (already processing)", content_hash)
+        # Lost a race with a request that has just started the job: join it.
+        running = jobs.get(("process", content_hash))
+        if running is not None and not running.finished:
+            return _event_stream_response(jobs.follow(running))
 
         def _busy():
             yield sse("error Another process is already handling this book.")
@@ -300,48 +349,8 @@ def stream_view(request, content_hash):
         logger.debug("stream_view routing to run_pipeline for %s", content_hash)
         pipeline_gen = run_pipeline(content_hash, raw_path.read_text(encoding="utf-8"), book.title)
 
-    def _event_stream():
-        logger.debug("stream_view _event_stream generator started for %s", content_hash)
-        from django.db import close_old_connections
-        close_old_connections()
-        logger.debug("stream_view connections closed, beginning pipeline for %s", content_hash)
-        success = True
-        error_message = ""
-        finished = False
-        last_heartbeat = time.monotonic()
-        try:
-            for event in pipeline_gen:
-                yield event
-                if event.startswith("data: error"):
-                    success = False
-                    error_message = event[len("data: error"):].strip()
-                # Signal liveness so this claim is not mistaken for an abandoned one.
-                if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL.total_seconds():
-                    ProcessedBook.objects.filter(content_hash=content_hash).update(
-                        updated_at=timezone.now()
-                    )
-                    last_heartbeat = time.monotonic()
-            finished = True
-        except Exception as exc:
-            finished = True
-            success = False
-            error_message = str(exc)
-            logger.exception("stream_view pipeline raised for %s", content_hash)
-            yield sse(f"error {exc}")
-        finally:
-            # Reached without `finished` when the client disconnects: Django closes the
-            # generator with GeneratorExit at a yield, and the book must not stay
-            # "processing" (which locks the user out until the claim goes stale).
-            if not finished:
-                success = False
-                error_message = "Interrupted: the connection closed before the run finished."
-            update_fields = {"status": "done" if success else "failed", "updated_at": timezone.now()}
-            if not success:
-                # error_message is a TextField; guard against absurdly long values.
-                update_fields["error_message"] = error_message[:5000]
-            ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
-
-    return _event_stream_response(_event_stream())
+    job = jobs.start(("process", content_hash), lambda: _process_events(content_hash, pipeline_gen))
+    return _event_stream_response(jobs.follow(job))
 
 
 def delete_view(request, content_hash):

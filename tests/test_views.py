@@ -6,7 +6,9 @@ from pathlib import Path
 from django.test import TestCase, TransactionTestCase, Client
 from django.urls import reverse
 from django.utils import timezone
-from reader import views
+import threading
+
+from reader import jobs, views
 from reader.models import ProcessedBook
 from reader.ingestion import compute_hash
 from reader.sse import sse
@@ -490,25 +492,85 @@ class StreamViewClaimTest(TransactionTestCase):
         response = self.client.get(reverse("reader:stream", args=[self.hash]))
         self.assertIn("data: done", b"".join(response.streaming_content).decode())
 
-    def test_client_disconnect_does_not_leave_book_processing(self):
-        # Django closes the response generator (GeneratorExit at a yield) when the
-        # browser goes away; the book must not stay "processing" and lock the user out.
+    # --- background job behaviour (real threads, so JOBS_INLINE is off) ---
+
+    def _threaded_stream(self, pipeline):
+        """Context: a seeded book whose run_pipeline is `pipeline`, jobs on real threads."""
+        import contextlib
         import tempfile
 
-        def _slow():
-            yield sse("parsing")
-            yield sse("chunk_progress 1 2")
+        @contextlib.contextmanager
+        def _ctx():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with self.settings(OUTPUTS_DIR=tmp_dir, JOBS_INLINE=False):
+                    self._seed_raw(tmp_dir)
+                    with patch("reader.views.run_pipeline", side_effect=lambda *a, **k: pipeline()) as run:
+                        yield run
+        return _ctx()
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            with self.settings(OUTPUTS_DIR=tmp_dir):
-                self._seed_raw(tmp_dir)
-                with patch("reader.views.run_pipeline", return_value=_slow()):
-                    response = self.client.get(reverse("reader:stream", args=[self.hash]))
-                    next(iter(response.streaming_content))
-                    response.close()  # what the server does when the client goes away
-        book = ProcessedBook.objects.get(pk=self.book.pk)
-        self.assertEqual(book.status, "failed")
-        self.assertIn("Interrupted", book.error_message)
+    def _wait_for_job(self):
+        import time
+        job = jobs.get(("process", self.hash))
+        deadline = time.monotonic() + 5
+        while not job.finished and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(job.finished)
+
+    def _gated_pipeline(self, gate):
+        def _pipeline():
+            yield sse("parsing")
+            gate.wait(5)
+            yield sse("chunk_progress 1 1")
+            yield sse("done")
+        return _pipeline
+
+    def test_closing_the_stream_does_not_stop_the_pipeline(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)):
+            response = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(response.streaming_content))
+            response.close()  # what the server does when the browser goes away
+            gate.set()
+            self._wait_for_job()
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "done")
+
+    def test_second_request_attaches_instead_of_refusing(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)) as run:
+            first = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(first.streaming_content))
+            second = self.client.get(reverse("reader:stream", args=[self.hash]))
+            gate.set()
+            body = b"".join(second.streaming_content).decode()
+            b"".join(first.streaming_content)
+            self._wait_for_job()
+        self.assertNotIn("Another process", body)
+        self.assertIn("data: parsing", body)
+        self.assertIn("data: done", body)
+        self.assertEqual(run.call_count, 1)
+
+    def test_reopened_stream_replays_earlier_events(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)):
+            first = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(first.streaming_content))
+            first.close()
+            second = self.client.get(reverse("reader:stream", args=[self.hash]))
+            gate.set()
+            body = b"".join(second.streaming_content).decode()
+            self._wait_for_job()
+        self.assertTrue(body.index("data: parsing") < body.index("data: chunk_progress"))
+
+    def test_failed_job_does_not_block_retry(self):
+        def _failing():
+            yield sse("error x")
+        with self._threaded_stream(_failing) as run:
+            b"".join(self.client.get(reverse("reader:stream", args=[self.hash])).streaming_content)
+            self._wait_for_job()
+            self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "failed")
+            b"".join(self.client.get(reverse("reader:stream", args=[self.hash])).streaming_content)
+            self._wait_for_job()
+        self.assertEqual(run.call_count, 2)
 
     def test_missing_raw_text_is_an_error_not_an_empty_book(self):
         import tempfile
