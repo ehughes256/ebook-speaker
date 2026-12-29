@@ -230,13 +230,15 @@ def _prepare_voice(model, ref_wav_path: Path) -> None:
 
 def synthesize_line(text: str, ref_wav_path: Path, exaggeration: float = 0.5) -> tuple:
     import numpy as np
+    import torch
     model = get_chatterbox_model()
     chunks = _split_text(text)
     wavs = []
     # Which voice is loaded is state on the one shared model, so synthesize a line at
     # a time: concurrent compiles would otherwise generate against whichever voice the
     # other one prepared last. They contend for a single GPU regardless.
-    with _synthesize_lock:
+    # inference_mode: without it, RAM piles up line after line on long compiles.
+    with _synthesize_lock, torch.inference_mode():
         _prepare_voice(model, ref_wav_path)
         for chunk in chunks:
             # Turbo ignores exaggeration (mood) and warns each time it is passed.

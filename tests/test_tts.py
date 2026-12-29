@@ -495,3 +495,18 @@ def test_original_model_accepts_short_reference_clips(tmp_path, _no_voice_loaded
     with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
         synthesize_line("Hi.", _wav(tmp_path / "short.wav", 1))
     mock_model.prepare_conditionals.assert_called_once()
+
+
+def test_synthesize_line_runs_without_gradient_tracking(tmp_path):
+    """Gradient tracking otherwise leaks RAM per line and gets long compiles OOM-killed."""
+    import torch
+    from unittest.mock import MagicMock, patch
+    from reader.tts import synthesize_line
+
+    seen = []
+    model = MagicMock()
+    model.generate.side_effect = lambda *a, **k: seen.append(torch.is_inference_mode_enabled()) or torch.zeros(1, 10)
+    with patch("reader.tts.get_chatterbox_model", return_value=model), patch("reader.tts._prepare_voice"):
+        synthesize_line("Hello.", tmp_path / "voice.wav")
+
+    assert seen == [True]
