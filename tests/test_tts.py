@@ -540,3 +540,21 @@ def test_load_narration_model_rejects_unknown_engine(settings):
     settings.NARRATION_ENGINE = "bogus"
     with pytest.raises(ValueError, match="NARRATION_ENGINE"):
         load_narration_model()
+
+
+def test_get_voxcpm_model_compiles_only_the_estimator():
+    pytest.importorskip("torch", reason="torch not installed")
+    import reader.tts as tts_module
+    voxcpm = MagicMock()
+    model = voxcpm.VoxCPM.from_pretrained.return_value
+    estimator = model.tts_model.feat_decoder.estimator
+    original = tts_module._voxcpm_model
+    tts_module._voxcpm_model = None
+    try:
+        with patch.dict("sys.modules", {"voxcpm": voxcpm}), patch("torch.compile") as compile_:
+            assert tts_module.get_voxcpm_model() is model
+    finally:
+        tts_module._voxcpm_model = original
+    assert voxcpm.VoxCPM.from_pretrained.call_args.kwargs["optimize"] is False
+    compile_.assert_called_once_with(estimator, fullgraph=True)
+    assert model.tts_model.feat_decoder.estimator is compile_.return_value

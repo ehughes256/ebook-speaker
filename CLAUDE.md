@@ -237,7 +237,7 @@ second copy of the rule silently breaks whichever side is stale.
 - `OPENAI_API_KEY` — used by `reader/llm.py` (required)
 - `OPENAI_MODEL` — defaults to `gpt-5.4-mini`
 - `ELEVENLABS_API_KEY` — used by `reader/tts.py` (required to load; empty forces Qwen fallback)
-- `NARRATION_ENGINE` — `chatterbox` (default) or `voxcpm2`; `synthesize_line` dispatches on it. VoxCPM2 takes the mood tag as a text instruction (`(sad)...`), re-reads the reference WAV on every line, outputs 48 kHz (Chatterbox: 24 kHz) and runs without `torch.compile`
+- `NARRATION_ENGINE` — `chatterbox` (default) or `voxcpm2`; `synthesize_line` dispatches on it. VoxCPM2 takes the mood tag as a text instruction (`(sad)...`), re-reads the reference WAV on every line, outputs 48 kHz (Chatterbox: 24 kHz) and compiles only the diffusion estimator with `torch.compile` (VoxCPM's `optimize=True` was slower; the first lines of a server run are slow while it warms up)
 - `CHATTERBOX_MODEL` — `turbo` (default) or `original`; the narration/cloning model `get_chatterbox_model` loads. Turbo is ~2x faster on the RTX A2000 but ignores `exaggeration`, so mood tags have no effect, and it rejects reference clips of 5s or less (a clear per-line error). `original` honors mood
 - `DB_ENGINE` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_HOST` / `DB_PORT` — PostgreSQL connection
 - `DEBUG` — defaults to **`False`**; set `DEBUG=True` in `.env` for local dev
