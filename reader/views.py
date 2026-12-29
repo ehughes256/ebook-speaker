@@ -18,6 +18,7 @@ from reader.ingestion import (
 )
 from reader import jobs
 from reader.compile import run_compile
+from reader.m4b import m4b_path, run_m4b, source_mp3s
 from reader.models import ProcessedBook
 from reader.output import (
     chapter_dir_path, ensure_output_dir, load_chapters, read_annotated, read_speakers,
@@ -93,11 +94,19 @@ def _running_jobs():
     return rows
 
 
+def _unfinished_books():
+    """Books that are not done and have no live job: failed, never started, or orphaned."""
+    running = {job.key[1] for job in jobs.active()}
+    books = ProcessedBook.objects.exclude(status="done").order_by("-created_at")
+    return [b for b in books if b.content_hash not in running]
+
+
 def upload_view(request):
     recent_books = ProcessedBook.objects.filter(status="done").order_by("-created_at")[:10]
     return render(request, "reader/upload.html", {
         "recent_books": recent_books,
         "running": _running_jobs(),
+        "unfinished": _unfinished_books(),
     })
 
 
@@ -509,6 +518,33 @@ def compile_stream_view(request, content_hash, chapter=None):
     validate_content_hash(content_hash)
     get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
     return _event_stream_response(jobs.follow(_start_compile_job(content_hash, chapter)))
+
+
+def m4b_view(request, content_hash):
+    validate_content_hash(content_hash)
+    book = get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
+    missing = [t for t, p in source_mp3s(book_output_dir(content_hash), book.title) if p is None]
+    return render(request, "reader/m4b.html", {"book": book, "missing": missing})
+
+
+def m4b_stream_view(request, content_hash):
+    validate_content_hash(content_hash)
+    book = get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
+    job = jobs.start(
+        ("m4b", content_hash), lambda: run_m4b(content_hash, book.title), reuse_finished=True
+    )
+    return _event_stream_response(jobs.follow(job))
+
+
+def m4b_download_view(request, content_hash):
+    validate_content_hash(content_hash)
+    book = get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
+    path = m4b_path(book_output_dir(content_hash))
+    _assert_within_outputs(path)
+    if not path.exists():
+        raise Http404
+    filename = re.sub(r"[\\/]", "-", book.title) + ".m4b"
+    return FileResponse(path.open("rb"), as_attachment=True, filename=filename, content_type="audio/mp4")
 
 
 def voice_view(request, content_hash, slug):

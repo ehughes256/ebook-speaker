@@ -111,7 +111,7 @@ and `upload_view` lists running jobs. Tests run jobs inline (`JOBS_INLINE`, set 
 4. **Listen** (`/listen/`, `/listen/<hash>/`) → library of books that have a compiled
    `full.mp3`, with a player per chapter.
 
-Other routes: `/compile/<hash>/[<chapter>/]` + `/compile/<hash>/[<chapter>/]stream/`
+Other routes: `/m4b/<hash>/` (+ `stream/`, `download/`: M4B build page, SSE job, attachment), `/compile/<hash>/[<chapter>/]` + `/compile/<hash>/[<chapter>/]stream/`
 (SSE compilation), `/audio/<hash>/[<chapter>/]` (serve `full.mp3`), `/voice/.../regenerate/`,
 `/speaker/.../update/`, `/cover/<hash>/`, `/delete/<hash>/`.
 
@@ -188,6 +188,7 @@ accepts every bracket, which is only appropriate when no speaker list is availab
 | `reader/llm.py` | OpenAI calls (model = `OPENAI_MODEL`, default `gpt-5.4-mini`): `extract_speakers`, `annotate_chunk`, `merge_speakers`, `split_segment`, `generate_delivery_style` |
 | `reader/output.py` | Owns everything under `outputs/<hash>/`: read/write `speakers.txt`, `annotated.txt` & `chapters.json` (`load_chapters`/`write_chapters`); `normalize_speaker_names`; `chapter_dir_path`; `update_speaker_attrs` |
 | `reader/tts.py` | Voice-sample generation (ElevenLabs → Qwen fallback) and Chatterbox helpers (`get_chatterbox_model`, `synthesize_line`); `slugify_name` |
+| `reader/m4b.py` | Builds `outputs/<hash>/audiobook.m4b` (AAC, chapter markers from each chapter's duration) from the compiled chapter MP3s; run as job `("m4b", hash)`; rebuilt only when a chapter MP3 is newer |
 | `reader/compile.py` | Line-by-line synthesis and `ffmpeg` MP3 assembly into `compiled/full.mp3` |
 | `reader/pipeline.py` | Orchestrates the three passes (`run_pipeline`, `run_book_pipeline`) as SSE generators |
 | `reader/sse.py` | `sse()` — formats one SSE `data:` frame; **every** yielded event must go through it |
