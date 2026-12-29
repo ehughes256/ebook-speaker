@@ -189,7 +189,11 @@ def get_chatterbox_model():
                     from chatterbox.tts_turbo import ChatterboxTurboTTS as Model
                 else:
                     from chatterbox.tts import ChatterboxTTS as Model
-                _chatterbox_model = Model.from_pretrained(device="cuda")
+                import perth
+                model = Model.from_pretrained(device="cuda")
+                # Watermarking deliberately off: output carries no AI-generated marker.
+                model.watermarker = perth.DummyWatermarker()
+                _chatterbox_model = model
     return _chatterbox_model
 
 

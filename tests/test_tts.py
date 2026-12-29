@@ -179,6 +179,7 @@ def test_get_chatterbox_model_caches_instance():
     try:
         with patch.dict("sys.modules", {
             "chatterbox": MagicMock(),
+            "perth": MagicMock(),
             "chatterbox.tts": MagicMock(**{
                 "ChatterboxTTS.from_pretrained.return_value": mock_instance
             }),
@@ -311,6 +312,7 @@ def _patched_loaders(qwen_loader, chatterbox_loader):
         "torch": MagicMock(),
         "qwen_tts": MagicMock(Qwen3TTSModel=qwen_cls),
         "chatterbox": MagicMock(),
+        "perth": MagicMock(),
         "chatterbox.tts": MagicMock(ChatterboxTTS=chatterbox_cls),
     }
 
@@ -444,14 +446,17 @@ def test_get_chatterbox_model_loads_turbo_when_configured(settings):
     mock_instance = MagicMock()
     original = tts_module._chatterbox_model
     tts_module._chatterbox_model = None
+    perth = MagicMock()
     try:
         with patch.dict("sys.modules", {
             "chatterbox": MagicMock(),
+            "perth": perth,
             "chatterbox.tts_turbo": MagicMock(**{
                 "ChatterboxTurboTTS.from_pretrained.return_value": mock_instance
             }),
         }):
             assert tts_module.get_chatterbox_model() is mock_instance
+            assert mock_instance.watermarker is perth.DummyWatermarker.return_value
     finally:
         tts_module._chatterbox_model = original
 
