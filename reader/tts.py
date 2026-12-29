@@ -60,8 +60,10 @@ def _sanitise_age(age: str) -> str:
 
 _model = None
 _chatterbox_model = None
+_voxcpm_model = None
 _model_lock = threading.Lock()
 _chatterbox_model_lock = threading.Lock()
+_voxcpm_model_lock = threading.Lock()
 
 # (absolute path, mtime) of the reference WAV currently embedded in _chatterbox_model, or None.
 # mtime is part of the key because regenerating a voice overwrites the same path.
@@ -197,6 +199,52 @@ def get_chatterbox_model():
     return _chatterbox_model
 
 
+def _narration_engine() -> str:
+    """The configured narration engine: "chatterbox" (default) or "voxcpm2"."""
+    from django.conf import settings as django_settings
+    engine = django_settings.NARRATION_ENGINE
+    if engine not in ("chatterbox", "voxcpm2"):
+        raise ValueError(f'NARRATION_ENGINE must be "chatterbox" or "voxcpm2", not {engine!r}')
+    return engine
+
+
+def get_voxcpm_model():
+    global _voxcpm_model
+    if _voxcpm_model is None:
+        with _voxcpm_model_lock:
+            if _voxcpm_model is None:
+                from voxcpm import VoxCPM
+                # shortcut: torch.compile is off because it failed to build on the target
+                # machine; turn `optimize` on if that is fixed and compiles are too slow.
+                _voxcpm_model = VoxCPM.from_pretrained(
+                    "openbmb/VoxCPM2", load_denoiser=False, optimize=False
+                )
+    return _voxcpm_model
+
+
+def load_narration_model():
+    """Load the configured narration model, so a missing GPU or package fails early."""
+    return get_voxcpm_model() if _narration_engine() == "voxcpm2" else get_chatterbox_model()
+
+
+def _synthesize_voxcpm(text: str, ref_wav_path: Path, mood: str) -> tuple:
+    import numpy as np
+    import torch
+    model = get_voxcpm_model()
+    # VoxCPM2 takes a leading "(...)" as a delivery instruction, so brackets in the
+    # book's own text are dropped to keep them from being read as one.
+    mood = re.sub(r"[()]", "", mood).strip()
+    prefix = f"({mood})" if mood else ""
+    wavs = []
+    with _synthesize_lock, torch.inference_mode():
+        for chunk in _split_text(re.sub(r"[()]", "", text)):
+            wav = model.generate(text=prefix + chunk, reference_wav_path=str(ref_wav_path))
+            if wav is None or wav.size == 0:
+                raise RuntimeError("VoxCPM2 returned empty audio")
+            wavs.append(wav)
+    return np.concatenate(wavs), model.tts_model.sample_rate
+
+
 # Turbo asserts this itself, with a bare AssertionError that names no voice.
 _TURBO_MIN_REFERENCE_SECONDS = 5.0
 
@@ -232,7 +280,15 @@ def _prepare_voice(model, ref_wav_path: Path) -> None:
     _chatterbox_ref_wav = ref
 
 
-def synthesize_line(text: str, ref_wav_path: Path, exaggeration: float = 0.5) -> tuple:
+def synthesize_line(
+    text: str, ref_wav_path: Path, exaggeration: float = 0.5, mood: str = ""
+) -> tuple:
+    """Return (samples, sample_rate) for `text` in the voice of `ref_wav_path`.
+
+    Chatterbox takes the mood as `exaggeration`; VoxCPM2 takes the `mood` words.
+    """
+    if _narration_engine() == "voxcpm2":
+        return _synthesize_voxcpm(text, ref_wav_path, mood)
     import numpy as np
     import torch
     model = get_chatterbox_model()

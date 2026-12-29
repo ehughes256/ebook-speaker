@@ -102,6 +102,11 @@ Once every chapter is compiled, the listen page's **Download M4B** builds one au
 Narration uses Chatterbox. `CHATTERBOX_MODEL=turbo` (the default) is about twice as fast but
 ignores the per-line mood; set `CHATTERBOX_MODEL=original` in `.env` to get mood-based delivery.
 
+`NARRATION_ENGINE=voxcpm2` narrates with VoxCPM2 instead. It follows the per-line mood and uses
+the same voice samples, but takes roughly 2-3x as long as Turbo on an RTX A2000 (about 6 GB VRAM).
+It needs `pip install voxcpm`; the model weights (about 5 GB) download on first use. Recompile a
+book to hear it in the new engine.
+
 Processing and compiling run as background jobs inside the server process, so you can
 close the tab and come back; running jobs are listed on the upload page. Use
 `python manage.py runserver --noreload` while jobs are running, because the autoreloader
@@ -113,6 +118,7 @@ machine:
 
 ```bash
 pip install qwen-tts torch chatterbox-tts
+pip install voxcpm   # only for NARRATION_ENGINE=voxcpm2
 pip install flash-attn --no-build-isolation   # optional, speeds up Qwen TTS
 ```
 

@@ -9,7 +9,7 @@ from django.conf import settings
 from reader.llm import split_segment
 from reader.output import chapter_dir_path, load_chapters, read_speakers
 from reader.sse import sse
-from reader.tts import get_chatterbox_model, slugify_name, synthesize_line
+from reader.tts import load_narration_model, slugify_name, synthesize_line
 
 _MOOD_EXAGGERATION = {
     "whisper": 0.2,
@@ -306,7 +306,7 @@ def run_compile(content_hash: str, chapter: int | None = None):
             yield sse("error Narrator voice file not found. Generate voices first.")
             return
 
-        get_chatterbox_model()
+        load_narration_model()
 
         # Warn upfront about any speakers whose voice files are missing
         missing_voices = [
@@ -332,7 +332,10 @@ def run_compile(content_hash: str, chapter: int | None = None):
                     logger.info("segment %d: speaker=%r ref=%s", i, segment["speaker"], ref_wav.name)
 
                     exaggeration = _MOOD_EXAGGERATION.get(segment.get("mood", "").lower(), 0.5)
-                    wav, sr = synthesize_line(segment["text"], ref_wav, exaggeration=exaggeration)
+                    wav, sr = synthesize_line(
+                        segment["text"], ref_wav,
+                        exaggeration=exaggeration, mood=segment.get("mood", ""),
+                    )
                     filename = f"{str(i).zfill(pad_files)}_{slug}.wav"
                     wav_path = compiled_dir / filename
                     sf.write(str(wav_path), wav, sr)

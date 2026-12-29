@@ -515,3 +515,28 @@ def test_synthesize_line_runs_without_gradient_tracking(tmp_path):
         synthesize_line("Hello.", tmp_path / "voice.wav")
 
     assert seen == [True]
+
+
+# --- VoxCPM2 (NARRATION_ENGINE) ---
+
+def test_synthesize_line_voxcpm2_passes_mood_and_drops_brackets(tmp_path, settings):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch", reason="torch not installed")
+    settings.NARRATION_ENGINE = "voxcpm2"
+    model = MagicMock()
+    model.tts_model.sample_rate = 48000
+    model.generate.return_value = np.zeros(10, dtype="float32")
+    ref = tmp_path / "voice.wav"
+    with patch("reader.tts.get_voxcpm_model", return_value=model):
+        _, sr = synthesize_line("Hello (there).", ref, mood="sad")
+        synthesize_line("(Aside) Hi.", ref)
+    assert sr == 48000
+    assert [c.kwargs["text"] for c in model.generate.call_args_list] == ["(sad)Hello there.", "Aside Hi."]
+    assert model.generate.call_args.kwargs["reference_wav_path"] == str(ref)
+
+
+def test_load_narration_model_rejects_unknown_engine(settings):
+    from reader.tts import load_narration_model
+    settings.NARRATION_ENGINE = "bogus"
+    with pytest.raises(ValueError, match="NARRATION_ENGINE"):
+        load_narration_model()
