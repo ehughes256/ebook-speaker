@@ -25,8 +25,17 @@ createdb reader   # then set DB_NAME / DB_USER / DB_PASSWORD / DB_HOST / DB_PORT
 GPU-only dependencies (not in requirements.txt — install separately on the target machine):
 ```bash
 pip install qwen-tts torch chatterbox-tts
+pip install "setuptools<81"                  # see note below — required by chatterbox
 pip install flash-attn --no-build-isolation  # optional, improves Qwen TTS speed
 ```
+
+The `setuptools` pin is load-bearing: `chatterbox-tts` pulls in `resemble-perth`, whose
+`perth/perth_net/__init__.py` imports `pkg_resources`, which setuptools removed in 81.
+`resemble-perth` 1.0.1 is the latest release and is not fixed upstream. Worse, `perth`
+catches the resulting `ImportError` and sets `PerthImplicitWatermarker = None`, so the
+symptom is not a missing module but `TypeError: 'NoneType' object is not callable` from
+`ChatterboxTTS.from_pretrained` — i.e. any compile fails at model load. If that error
+appears, check the setuptools version first.
 
 Voice **samples** can be produced via the ElevenLabs API (no GPU). Local Qwen TTS and
 full audiobook **compilation** (Chatterbox) require a CUDA GPU.
@@ -64,6 +73,27 @@ and interrupted runs resume.
 2. **Progress** (`/progress/<hash>/`) → page opens `EventSource` to `/stream/<hash>/` →
    runs the pipeline synchronously, streaming SSE events → JS redirects to
    `/results/<hash>/` on `done`. `stream_view` marks the book `done`/`failed` at the end.
+
+   `stream_view` claims the book first (`_claim_for_processing`) by flipping its status
+   to `processing`, so two concurrent requests can't both run the pipeline; the loser
+   gets an `error` event. Because nothing resets that flag if the process dies mid-run,
+   a claim is also granted when the book is already `processing` but its `updated_at` is
+   older than `STALE_PROCESSING_AFTER` — the running pipeline refreshes `updated_at`
+   every `HEARTBEAT_INTERVAL` to prove it is alive. Note `QuerySet.update()` bypasses
+   `auto_now`, so every status write sets `updated_at` explicitly.
+
+   Waiting out that timeout is only the fallback. A process starting up means every
+   `processing` row in the table belongs to a dead owner, so `ReaderConfig.ready()`
+   calls `apps.release_abandoned_claims()` to fail them immediately — otherwise a crash
+   or Ctrl-C locks the user out of their own book for `STALE_PROCESSING_AFTER`. That
+   release is skipped when the process is not serving (`apps._serving()`, an allow-list:
+   under `manage.py` only `runserver` serves, so `migrate`, `shell` and the rest — which
+   may run beside a live server mid-pipeline — never release; pytest is excluded too).
+
+   Only pipeline *events* refresh the heartbeat, so the pipeline must keep yielding
+   within `STALE_PROCESSING_AFTER` (Pass 1 emits `extract_progress` per chunk for this).
+   `stream_view` writes the final status in a `finally`, so a client disconnect
+   (`GeneratorExit`) marks the book `failed` instead of leaving it `processing`.
 3. **Results** (`/results/<hash>/`) → renders speakers + annotated script; speakers can be
    edited and individual voices regenerated; full-audiobook compilation is launched here.
 4. **Listen** (`/listen/`, `/listen/<hash>/`) → library of books that have a compiled
@@ -75,8 +105,9 @@ Other routes: `/compile/<hash>/[<chapter>/]` + `/compile/<hash>/[<chapter>/]stre
 
 ### Pipeline (`reader/pipeline.py`)
 
-Two generators yield SSE strings; `stream_view` picks based on whether `chapters.json`
-exists:
+Two generators yield SSE strings (always via `reader.sse.sse`, never an f-string — a
+newline in an interpolated exception message would otherwise end the `data:` field early
+and truncate the event); `stream_view` picks based on whether `chapters.json` exists:
 
 - **`run_pipeline()`** — single-document books.
 - **`run_book_pipeline()`** — multi-chapter books; the speaker cast accumulates across
@@ -110,6 +141,32 @@ using **Chatterbox TTS** (`get_chatterbox_model`, CUDA; mood maps to an `exagger
 value), converts to MP3 in batches, and concatenates into `compiled/full.mp3` with
 `ffmpeg`. Missing character voices fall back to the narrator voice.
 
+Segments are synthesized **grouped by voice**, not in reading order: Chatterbox has to
+embed the reference WAV whenever the voice changes (~170ms measured on an RTX A2000,
+against ~2.3s to synthesize a short line) and dialogue alternates speakers constantly, so
+reading order pays that on nearly every segment. `_voice_batches` groups the
+segments by resolved reference WAV (so narrator-fallback speakers join the narrator's
+batch) while keeping each segment's 1-based reading-order index, and `tts.synthesize_line`
+calls `prepare_conditionals` only when the reference WAV differs from the one already
+loaded (tracked in `tts._chatterbox_ref_wav`) — one voice load per voice per chapter
+instead of one per segment. Two consequences to preserve when touching this code: the WAV
+filename must stay numbered with the original segment index, because `_concatenate_mp3s`
+sorts by filename to restore reading order; and `synthesize_line` holds
+`tts._synthesize_lock` for the whole line, because which voice is loaded is state on the
+one shared model and concurrent compiles would otherwise generate in each other's voices.
+
+`run_compile` refuses a second concurrent run for the same book/chapter (in-process set):
+two runs share `compiled/` and each deletes the parts the other still needs. A failed join
+yields `error`, not `done`. `tts._prepare_voice` caches the loaded reference WAV by
+(path, mtime), because regenerating a voice overwrites the same path.
+
+`_parse_segments` runs from one `[TAG]` to the next, so a segment may span lines. It
+takes a `roster` (`speaker_roster(speakers)` — lowercased names + aliases) and only
+treats a bracket as a speaker tag when the name is on it; otherwise editorial brackets
+in the prose (`[sic]`, folio marks, stage directions) would be read as speakers, dropping
+the bracketed word and misattributing the rest of the sentence. Passing `roster=None`
+accepts every bracket, which is only appropriate when no speaker list is available.
+
 ### Key modules
 
 | Module | Responsibility |
@@ -117,11 +174,13 @@ value), converts to MP3 in batches, and concatenates into `compiled/full.mp3` wi
 | `reader/ingestion.py` | Parse PDF/EPUB/txt → text; SHA-256 hash; chapter splitting (`split_text_chapters`, `split_epub_chapters`); cover art (`extract_epub_cover`, `fetch_openlibrary_cover`) |
 | `reader/chunker.py` | Split text into ≤3000-token chunks with 200-token overlap context |
 | `reader/llm.py` | OpenAI calls (model = `OPENAI_MODEL`, default `gpt-5.4-mini`): `extract_speakers`, `annotate_chunk`, `merge_speakers`, `split_segment`, `generate_delivery_style` |
-| `reader/output.py` | Read/write `speakers.txt` & `annotated.txt`; `normalize_speaker_names`; `chapter_dir_path`; `update_speaker_attrs` |
+| `reader/output.py` | Owns everything under `outputs/<hash>/`: read/write `speakers.txt`, `annotated.txt` & `chapters.json` (`load_chapters`/`write_chapters`); `normalize_speaker_names`; `chapter_dir_path`; `update_speaker_attrs` |
 | `reader/tts.py` | Voice-sample generation (ElevenLabs → Qwen fallback) and Chatterbox helpers (`get_chatterbox_model`, `synthesize_line`); `slugify_name` |
 | `reader/compile.py` | Line-by-line synthesis and `ffmpeg` MP3 assembly into `compiled/full.mp3` |
 | `reader/pipeline.py` | Orchestrates the three passes (`run_pipeline`, `run_book_pipeline`) as SSE generators |
+| `reader/sse.py` | `sse()` — formats one SSE `data:` frame; **every** yielded event must go through it |
 | `reader/views.py` | Django views; `stream_view` / `compile_stream_view` wrap generators in `StreamingHttpResponse` |
+| `reader/apps.py` | `ReaderConfig.ready()` → `release_abandoned_claims()`: frees books left `processing` by a dead process |
 
 ### Output directory layout
 
@@ -149,6 +208,14 @@ outputs/<sha256>/
 In `speakers.txt`, any name, alias, or field value containing a delimiter is
 backslash-escaped — `\` → `\\`, `|` → `\p`, `,` → `\c`, newline → `\n` — so each speaker
 stays on one physical line and survives a write→read round-trip (`reader/output.py`).
+
+Chapter directory names are zero-padded to the book's chapter count (`chapters/01/` for
+a 12-chapter book, `chapters/001/` for a 120-chapter one), so sorted order matches
+reading order. **Always build these paths with `output.chapter_dir_path`** and read/write
+`chapters.json` only through `output.load_chapters` / `output.write_chapters`: the writer
+(`process_view`) and the readers (`run_book_pipeline`, `run_compile`,
+`_has_incomplete_chapters`, the listen/results views) have to agree on the padding, and a
+second copy of the rule silently breaks whichever side is stale.
 
 ### Settings
 

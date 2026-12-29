@@ -213,28 +213,36 @@ def split_epub_chapters(file_bytes: bytes) -> list[dict]:
 
 
 def _epub_chapters_from_toc(toc, doc_by_name: dict) -> list[dict]:
-    """Build chapters from the epub TOC. Top-level entries only → one chapter each."""
+    """Build chapters from the epub TOC, recursing into nested entries."""
     chapters = []
+    _collect_toc_chapters(toc, doc_by_name, chapters)
+    return chapters
+
+
+def _collect_toc_chapters(toc, doc_by_name: dict, chapters: list) -> None:
     for item in toc:
         if isinstance(item, tuple):
-            section, _ = item   # ignore sub-entries; they belong to this chapter
+            section, children = item
             title = getattr(section, "title", "") or ""
             href = getattr(section, "href", "") or ""
         else:
+            section = item
+            children = []
             title = getattr(item, "title", "") or ""
             href = getattr(item, "href", "") or ""
 
-        if not href:
-            continue
-        doc_name = os.path.basename(href.split("#")[0])
-        text = doc_by_name.get(doc_name, "")
-        if len(text.split()) < 50:
-            continue  # skip TOC pages, copyright notices, etc.
-        chapters.append({
-            "title": title.strip() or f"Chapter {len(chapters) + 1}",
-            "text": text,
-        })
-    return chapters
+        doc_name = os.path.basename(href.split("#")[0]) if href else ""
+        text = doc_by_name.get(doc_name, "") if doc_name else ""
+        has_content = len(text.split()) >= 50
+
+        if has_content:
+            chapters.append({
+                "title": title.strip() or f"Chapter {len(chapters) + 1}",
+                "text": text,
+            })
+        elif children:
+            # Parent has no substantial content (e.g. a Part title page) — recurse
+            _collect_toc_chapters(children, doc_by_name, chapters)
 
 
 def _epub_chapters_from_spine(texts: list[str]) -> list[dict]:

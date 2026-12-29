@@ -1,3 +1,4 @@
+import re
 import pytest
 from reader.tts import slugify_name, build_instruct, _split_text, _MAX_CHARS
 
@@ -190,29 +191,96 @@ def test_get_chatterbox_model_caches_instance():
         tts_module._chatterbox_model = original
 
 
-def test_synthesize_line_calls_chatterbox_generate(tmp_path):
+@pytest.fixture
+def _no_voice_loaded():
+    """Reset the module-global 'which voice is prepared' marker around a test."""
+    import reader.tts as tts_module
+    original = tts_module._chatterbox_ref_wav
+    tts_module._chatterbox_ref_wav = None
+    try:
+        yield
+    finally:
+        tts_module._chatterbox_ref_wav = original
+
+
+def _mock_chatterbox(torch):
+    mock_model = MagicMock()
+    mock_model.sr = 24000
+    mock_model.generate.return_value = torch.zeros(1, 24000)
+    return mock_model
+
+
+def test_synthesize_line_prepares_voice_then_generates(tmp_path, _no_voice_loaded):
     torch = pytest.importorskip("torch", reason="torch not installed")
     import soundfile as sf
     wav_file = tmp_path / "narrator.wav"
     sf.write(str(wav_file), np.zeros(12000, dtype=np.float32), 12000)
 
-    mock_model = MagicMock()
-    mock_model.sr = 24000
-    mock_model.generate.return_value = torch.zeros(1, 24000)
+    mock_model = _mock_chatterbox(torch)
 
     with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
         wav, sr = synthesize_line("Hello world.", wav_file, exaggeration=0.6)
 
-    mock_model.generate.assert_called_once_with(
-        "Hello world.",
-        audio_prompt_path=str(wav_file),
-        exaggeration=0.6,
-    )
+    mock_model.prepare_conditionals.assert_called_once_with(str(wav_file.absolute()))
+    # No audio_prompt_path: passing one would re-embed the reference clip per call.
+    mock_model.generate.assert_called_once_with("Hello world.", exaggeration=0.6)
     assert sr == 24000
     assert len(wav) == 24000
 
 
-def test_synthesize_line_raises_on_empty_audio(tmp_path):
+def test_synthesize_line_reuses_prepared_voice_for_same_ref(tmp_path, _no_voice_loaded):
+    torch = pytest.importorskip("torch", reason="torch not installed")
+    import soundfile as sf
+    wav_file = tmp_path / "narrator.wav"
+    sf.write(str(wav_file), np.zeros(12000, dtype=np.float32), 12000)
+
+    mock_model = _mock_chatterbox(torch)
+
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        synthesize_line("One.", wav_file)
+        synthesize_line("Two.", wav_file, exaggeration=0.75)
+
+    assert mock_model.prepare_conditionals.call_count == 1
+    assert mock_model.generate.call_count == 2
+
+
+def test_synthesize_line_reprepares_when_voice_changes(tmp_path, _no_voice_loaded):
+    torch = pytest.importorskip("torch", reason="torch not installed")
+    import soundfile as sf
+    narrator = tmp_path / "narrator.wav"
+    alice = tmp_path / "alice.wav"
+    for path in (narrator, alice):
+        sf.write(str(path), np.zeros(12000, dtype=np.float32), 12000)
+
+    mock_model = _mock_chatterbox(torch)
+
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        synthesize_line("One.", narrator)
+        synthesize_line("Two.", alice)
+        synthesize_line("Three.", narrator)
+
+    assert [c[0][0] for c in mock_model.prepare_conditionals.call_args_list] == [
+        str(narrator.absolute()), str(alice.absolute()), str(narrator.absolute()),
+    ]
+
+
+def test_synthesize_line_failed_prepare_is_not_cached(tmp_path, _no_voice_loaded):
+    import reader.tts as tts_module
+    wav_file = tmp_path / "narrator.wav"
+    wav_file.write_bytes(b"not audio")
+
+    mock_model = MagicMock()
+    mock_model.prepare_conditionals.side_effect = RuntimeError("bad reference clip")
+
+    with patch("reader.tts.get_chatterbox_model", return_value=mock_model):
+        with pytest.raises(RuntimeError, match="bad reference clip"):
+            synthesize_line("Hello.", wav_file)
+
+    # A half-loaded voice must not be reused by the next line of the same batch.
+    assert tts_module._chatterbox_ref_wav is None
+
+
+def test_synthesize_line_raises_on_empty_audio(tmp_path, _no_voice_loaded):
     import soundfile as sf
     wav_file = tmp_path / "narrator.wav"
     sf.write(str(wav_file), np.zeros(12000, dtype=np.float32), 12000)
@@ -325,3 +393,32 @@ def test_get_chatterbox_model_initializes_once_under_concurrency():
         assert all(r is instance for r in results)
     finally:
         tts_module._chatterbox_model = original
+
+
+def test_slugify_name_without_ascii_letters_is_unique_and_routable():
+    # "Анна" used to slug to "", sharing ".wav" and producing an unroutable URL.
+    a, b = slugify_name("Анна"), slugify_name("李明")
+    assert a and b and a != b
+    assert slugify_name("Анна") == a
+    assert re.fullmatch(r"[a-z0-9_]+", a)
+
+
+def test_build_instruct_accepts_numeric_age():
+    # JSON mode can return {"age": 30}; that used to raise AttributeError on .strip().
+    assert "adult" in build_instruct({"name": "Bob", "sex": "male", "age": 30})
+
+
+def test_prepare_voice_reloads_when_the_reference_file_is_rewritten(tmp_path, _no_voice_loaded):
+    import os
+    import reader.tts as tts_module
+    wav = tmp_path / "alice.wav"
+    wav.write_bytes(b"v1")
+    model = MagicMock()
+    tts_module._prepare_voice(model, wav)
+    tts_module._prepare_voice(model, wav)
+    assert model.prepare_conditionals.call_count == 1
+    # "Regenerate voice" overwrites the same path: that must not look cached.
+    wav.write_bytes(b"v2")
+    os.utime(wav, ns=(1, 1))
+    tts_module._prepare_voice(model, wav)
+    assert model.prepare_conditionals.call_count == 2

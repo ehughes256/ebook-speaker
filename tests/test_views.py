@@ -1,8 +1,15 @@
+from datetime import timedelta
+from unittest.mock import patch
+
 import pytest
-from django.test import TestCase, Client
+from pathlib import Path
+from django.test import TestCase, TransactionTestCase, Client
 from django.urls import reverse
+from django.utils import timezone
+from reader import views
 from reader.models import ProcessedBook
 from reader.ingestion import compute_hash
+from reader.sse import sse
 
 
 class UploadViewTest(TestCase):
@@ -31,6 +38,38 @@ class ProcessViewTest(TestCase):
                     {"input_text": "Hello world. \"Hi,\" she said."},
                 )
         self.assertEqual(ProcessedBook.objects.count(), 1)
+
+    def test_upload_with_no_extractable_text_is_rejected(self):
+        # A scanned PDF extracts to nothing; every one would share a single empty book.
+        import tempfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                with patch("reader.views.normalize_input", return_value=("\n\n", "scan")):
+                    response = self.client.post(
+                        reverse("reader:process"),
+                        {"input_file": SimpleUploadedFile("scan.pdf", b"%PDF-1.4")},
+                    )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ProcessedBook.objects.count(), 0)
+
+    def test_reupload_restores_raw_text_lost_after_row_was_created(self):
+        # The row can exist without raw.txt if a request died between the two writes.
+        import tempfile
+        text = "Hello world. \"Hi,\" she said."
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                ProcessedBook.objects.create(content_hash=compute_hash(text), title="t", output_path="x")
+                self.client.post(reverse("reader:process"), {"input_text": text})
+                self.assertEqual((Path(tmp_dir) / compute_hash(text) / "raw.txt").read_text(), text)
+
+    def test_pasted_text_title_is_not_sent_to_openlibrary(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                with patch("reader.views.fetch_openlibrary_cover") as fetch:
+                    self.client.post(reverse("reader:process"), {"input_text": "A private first line.\n\nMore."})
+        fetch.assert_not_called()
 
     def test_post_text_redirects_to_progress(self):
         import tempfile
@@ -376,3 +415,188 @@ class UploadSizeCapTest(TestCase):
                 )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(ProcessedBook.objects.count(), 1)
+
+
+class StreamViewClaimTest(TransactionTestCase):
+    """stream_view claims a book so two requests can't run one pipeline twice, and
+    re-claims one whose owner died mid-run (see views.STALE_PROCESSING_AFTER).
+
+    TransactionTestCase, not TestCase: _event_stream calls close_old_connections(),
+    which closes the connection TestCase's wrapping transaction lives on.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.hash = compute_hash("claim test text")
+        self.book = ProcessedBook.objects.create(
+            content_hash=self.hash, title="Claim", status="pending",
+            output_path=f"outputs/{self.hash}/",
+        )
+
+    def _seed_raw(self, tmp_dir):
+        (Path(tmp_dir) / self.hash).mkdir()
+        (Path(tmp_dir) / self.hash / "raw.txt").write_text("claim test text")
+
+    def _stream(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                self._seed_raw(tmp_dir)
+                with patch("reader.views.run_pipeline", return_value=iter([sse("done")])):
+                    response = self.client.get(reverse("reader:stream", args=[self.hash]))
+                    return b"".join(response.streaming_content).decode()
+
+    def _age_book(self, delta):
+        ProcessedBook.objects.filter(pk=self.book.pk).update(
+            updated_at=timezone.now() - delta
+        )
+
+    def test_pending_book_is_claimed_and_runs(self):
+        body = self._stream()
+        self.assertIn("data: done", body)
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "done")
+
+    def test_failed_book_can_be_reclaimed(self):
+        ProcessedBook.objects.filter(pk=self.book.pk).update(status="failed")
+        self.assertIn("data: done", self._stream())
+
+    def test_live_processing_book_is_refused(self):
+        ProcessedBook.objects.filter(pk=self.book.pk).update(status="processing")
+        self._age_book(timedelta(seconds=5))
+        body = self._stream()
+        self.assertIn("Another process is already handling this book.", body)
+        # The live owner keeps its claim.
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "processing")
+
+    def test_stale_processing_book_is_reclaimed(self):
+        # Regression: a process that died mid-run used to leave the book in
+        # "processing" forever, locking the user out with no way back via the UI.
+        ProcessedBook.objects.filter(pk=self.book.pk).update(status="processing")
+        self._age_book(views.STALE_PROCESSING_AFTER + timedelta(minutes=1))
+        body = self._stream()
+        self.assertIn("data: done", body)
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "done")
+
+    def test_claim_refreshes_updated_at(self):
+        # QuerySet.update() bypasses auto_now, so the staleness check only works if
+        # the claim sets updated_at explicitly.
+        self._age_book(timedelta(hours=2))
+        stale = ProcessedBook.objects.get(pk=self.book.pk).updated_at
+        views._claim_for_processing(self.hash)
+        self.assertGreater(ProcessedBook.objects.get(pk=self.book.pk).updated_at, stale)
+
+    def test_done_book_streams_done_without_reclaiming(self):
+        ProcessedBook.objects.filter(pk=self.book.pk).update(status="done")
+        response = self.client.get(reverse("reader:stream", args=[self.hash]))
+        self.assertIn("data: done", b"".join(response.streaming_content).decode())
+
+    def test_client_disconnect_does_not_leave_book_processing(self):
+        # Django closes the response generator (GeneratorExit at a yield) when the
+        # browser goes away; the book must not stay "processing" and lock the user out.
+        import tempfile
+
+        def _slow():
+            yield sse("parsing")
+            yield sse("chunk_progress 1 2")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                self._seed_raw(tmp_dir)
+                with patch("reader.views.run_pipeline", return_value=_slow()):
+                    response = self.client.get(reverse("reader:stream", args=[self.hash]))
+                    next(iter(response.streaming_content))
+                    response.close()  # what the server does when the client goes away
+        book = ProcessedBook.objects.get(pk=self.book.pk)
+        self.assertEqual(book.status, "failed")
+        self.assertIn("Interrupted", book.error_message)
+
+    def test_missing_raw_text_is_an_error_not_an_empty_book(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                response = self.client.get(reverse("reader:stream", args=[self.hash]))
+                body = b"".join(response.streaming_content).decode()
+        self.assertIn("data: error", body)
+        # Not claimed, so a re-upload (which now restores raw.txt) can still run it.
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "pending")
+
+    def test_failing_pipeline_records_single_line_error(self):
+        import tempfile
+
+        def _boom():
+            # run_pipeline is a generator function, so a real failure surfaces on
+            # iteration, not on the call. side_effect would raise too early.
+            raise RuntimeError("ffmpeg failed:\nInvalid data")
+            yield
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.settings(OUTPUTS_DIR=tmp_dir):
+                self._seed_raw(tmp_dir)
+                with patch("reader.views.run_pipeline", return_value=_boom()):
+                    response = self.client.get(reverse("reader:stream", args=[self.hash]))
+                    body = b"".join(response.streaming_content).decode()
+
+        # The whole message survives in one frame rather than being truncated at
+        # the newline.
+        self.assertIn("data: error ffmpeg failed: Invalid data", body)
+        self.assertEqual(body.count("\n\n"), 1)
+        book = ProcessedBook.objects.get(pk=self.book.pk)
+        self.assertEqual(book.status, "failed")
+        self.assertIn("Invalid data", book.error_message)
+
+
+class ChapterPaddingConsistencyTest(TestCase):
+    """process_view writes chapter dirs; the pipeline and _has_incomplete_chapters read
+    them back. All three must agree on zero-padding, which is why the rule lives only in
+    output.chapter_dir_path. A 100-chapter book pads to 3 digits, so a stale 2-digit
+    copy of the rule would break here and nowhere else."""
+
+    def setUp(self):
+        self.client = Client()
+
+    def _post_book(self, tmp_dir, n_chapters):
+        text = "\n\n".join(
+            f"Chapter {i}\n\nBody of chapter {i} with enough words to matter."
+            for i in range(1, n_chapters + 1)
+        )
+        with self.settings(OUTPUTS_DIR=tmp_dir):
+            self.client.post(reverse("reader:process"), {"input_text": text})
+        return ProcessedBook.objects.get()
+
+    def test_written_chapter_dirs_are_the_ones_readers_look_for(self):
+        import tempfile
+        from pathlib import Path
+        from reader.output import chapter_dir_path, load_chapters
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            book = self._post_book(tmp_dir, 100)
+            out_dir = Path(tmp_dir) / book.content_hash
+            chapters_meta = load_chapters(out_dir)
+            self.assertEqual(len(chapters_meta), 100)
+
+            # Padding is 3 digits at this chapter count, and every raw.txt that
+            # process_view wrote sits exactly where chapter_dir_path points.
+            self.assertEqual(chapter_dir_path(out_dir, 1, 100).name, "001")
+            for i in range(1, 101):
+                self.assertTrue(
+                    (chapter_dir_path(out_dir, i, 100) / "raw.txt").exists(),
+                    f"chapter {i} raw.txt not where readers expect it",
+                )
+
+    def test_has_incomplete_chapters_agrees_with_written_layout(self):
+        import tempfile
+        from pathlib import Path
+        from reader.output import chapter_dir_path
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            book = self._post_book(tmp_dir, 100)
+            out_dir = Path(tmp_dir) / book.content_hash
+
+            self.assertTrue(views._has_incomplete_chapters(out_dir))
+            for i in range(1, 101):
+                (chapter_dir_path(out_dir, i, 100) / "annotated.txt").write_text("[NARRATOR] x")
+            self.assertFalse(views._has_incomplete_chapters(out_dir))
+
+            # Removing one chapter's output makes it incomplete again.
+            (chapter_dir_path(out_dir, 42, 100) / "annotated.txt").unlink()
+            self.assertTrue(views._has_incomplete_chapters(out_dir))

@@ -2,12 +2,14 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from django.conf import settings
 
 from reader.llm import split_segment
-from reader.output import chapter_dir_path, read_speakers
+from reader.output import chapter_dir_path, load_chapters, read_speakers
+from reader.sse import sse
 from reader.tts import get_chatterbox_model, slugify_name, synthesize_line
 
 _MOOD_EXAGGERATION = {
@@ -58,9 +60,10 @@ logger = logging.getLogger(__name__)
 
 CONVERT_BATCH_SIZE = 10
 
-# Matches each [TAG] text block in annotated.txt as an independent segment.
-# Captures: (1) tag content, (2) text until the next [ or end of string.
-_SEGMENT_RE = re.compile(r"\[([^\]]+)\]\s*([^\[]+)", re.DOTALL)
+# Matches a candidate [TAG] in annotated.txt. Tags never span lines, so excluding
+# newlines stops an unclosed "[" from swallowing text up to a "]" lines later.
+# Whether a candidate is really a speaker tag is decided by _is_speaker_tag.
+_TAG_RE = re.compile(r"\[([^\]\n]+)\]")
 
 # Matches double-quoted dialogue — handles ASCII (") and typographic ("...") quotes.
 _OPEN_QUOTE = r'["\u201c]'
@@ -112,19 +115,80 @@ def _split_mixed_segment(speaker: str, mood: str, text: str) -> list[dict]:
     return parts or [{"speaker": speaker, "mood": mood, "text": text}]
 
 
-def _parse_segments(annotated_text: str) -> list[dict]:
-    """Return a flat list of {speaker, mood, text} dicts from annotated.txt content."""
+def _split_tag(tag: str) -> tuple[str, str]:
+    """Split a tag's inner text into (speaker, mood)."""
+    parts = tag.split("|", 1)
+    speaker = parts[0].strip()
+    mood = parts[1].strip().removeprefix("mood=").strip() if len(parts) > 1 else ""
+    return speaker, mood
+
+
+def _is_speaker_tag(tag: str, roster: set[str] | None) -> bool:
+    """True when a bracketed candidate names a real speaker rather than incidental prose.
+
+    Books contain editorial brackets — "[sic]", stage directions, footnote markers —
+    which are not speaker tags. Treating them as tags silently drops the bracketed
+    word and misattributes the rest of the sentence, so a candidate only counts when
+    its name is on the roster. `roster` is None when no speaker list is available
+    (direct callers, older tests), in which case every candidate is accepted.
+    """
+    name = _split_tag(tag)[0].lower()
+    if not name:
+        return False
+    if roster is None:
+        return True
+    return name == "narrator" or name in roster
+
+
+def speaker_roster(speakers: list[dict]) -> set[str]:
+    """Lowercased names and aliases of every known speaker, for _parse_segments."""
+    roster = set()
+    for speaker in speakers:
+        roster.add(speaker["name"].lower())
+        roster.update(alias.lower() for alias in speaker.get("aliases", []))
+    return roster
+
+
+def _parse_segments(annotated_text: str, roster: set[str] | None = None) -> list[dict]:
+    """Return a flat list of {speaker, mood, text} dicts from annotated.txt content.
+
+    Text runs from one speaker tag to the next, so a segment may span lines and may
+    contain brackets that are not speaker tags.
+    """
+    tags = [m for m in _TAG_RE.finditer(annotated_text) if _is_speaker_tag(m.group(1), roster)]
     segments = []
-    for m in _SEGMENT_RE.finditer(annotated_text):
-        tag = m.group(1).strip()
-        text = m.group(2).strip()
+    for i, m in enumerate(tags):
+        end = tags[i + 1].start() if i + 1 < len(tags) else len(annotated_text)
+        text = annotated_text[m.end():end].strip()
         if not text:
             continue
-        parts = tag.split("|", 1)
-        speaker = parts[0].strip()
-        mood = parts[1].strip().removeprefix("mood=").strip() if len(parts) > 1 else ""
+        speaker, mood = _split_tag(m.group(1).strip())
         segments.extend(_split_mixed_segment(speaker, mood, text))
     return segments
+
+
+def _voice_batches(
+    segments: list[dict],
+    speaker_wavs_ci: dict[str, Path],
+    narrator_wav: Path,
+) -> list[tuple[Path, list[tuple[int, dict]]]]:
+    """Group segments by the voice they use, keeping each segment's 1-based position.
+
+    Loading a reference voice into Chatterbox costs ~170ms, and dialogue switches
+    speaker constantly, so a straight walk through the script pays that on nearly every
+    segment. Grouping means one load per voice per chapter: `synthesize_line` reuses the
+    prepared voice for a whole batch.
+
+    Order within a batch is preserved and each segment keeps its original index, which
+    is what the WAV filename is numbered with — `_concatenate_mp3s` sorts by filename,
+    so the audiobook still assembles in reading order. Batches are keyed by resolved
+    WAV, so speakers falling back to the narrator voice join the narrator's batch.
+    """
+    batches: dict[Path, list[tuple[int, dict]]] = {}
+    for i, segment in enumerate(segments, start=1):
+        ref_wav = speaker_wavs_ci.get(segment["speaker"].lower(), narrator_wav)
+        batches.setdefault(ref_wav, []).append((i, segment))
+    return list(batches.items())
 
 
 def _convert_to_mp3(wav_path: Path) -> Path:
@@ -133,6 +197,7 @@ def _convert_to_mp3(wav_path: Path) -> Path:
         ["ffmpeg", "-y", "-i", str(wav_path), "-q:a", "2", str(mp3_path)],
         check=True,
         capture_output=True,
+        timeout=300,
     )
     wav_path.unlink()
     return mp3_path
@@ -165,6 +230,7 @@ def _concatenate_mp3s(compiled_dir: Path) -> Path:
              "-c", "copy", str(out_path)],
             check=True,
             capture_output=True,
+            timeout=1800,
         )
     finally:
         list_path.unlink(missing_ok=True)
@@ -185,25 +251,48 @@ def _convert_batch(wav_paths: list[Path]) -> list[Path]:
     return failed
 
 
+# shortcut: in-process only. The Chatterbox model is per-process anyway, so this assumes one
+# server process; use a lockfile if compiles ever run from several.
+_active_compiles: set[tuple] = set()
+_active_compiles_lock = threading.Lock()
+
+
 def run_compile(content_hash: str, chapter: int | None = None):
+    """Run one compile per (book, chapter) at a time.
+
+    Two runs share compiled/ and each deletes the parts the other still needs, so a
+    second request (another tab, an EventSource retry) is refused instead of racing.
+    """
+    key = (content_hash, chapter)
+    with _active_compiles_lock:
+        if key in _active_compiles:
+            yield sse("error A compile for this book is already running.")
+            return
+        _active_compiles.add(key)
+    try:
+        yield from _compile(content_hash, chapter)
+    finally:
+        with _active_compiles_lock:
+            _active_compiles.discard(key)
+
+
+def _compile(content_hash: str, chapter: int | None):
     """Generator that synthesizes each annotated segment with the speaker's cloned voice and yields SSE strings."""
     if shutil.which("ffmpeg") is None:
-        yield "data: error ffmpeg not found on PATH.\n\n"
+        yield sse("error ffmpeg not found on PATH.")
         return
     try:
-        import json as _json
         import soundfile as sf
 
         out_dir = Path(settings.OUTPUTS_DIR) / content_hash
 
         if chapter is not None:
-            chapters_path = out_dir / "chapters.json"
-            if not chapters_path.exists():
-                yield "data: error No chapters.json found for this book.\n\n"
+            chapters_meta = load_chapters(out_dir)
+            if chapters_meta is None:
+                yield sse("error No chapters.json found for this book.")
                 return
-            chapters_meta = _json.loads(chapters_path.read_text(encoding="utf-8"))
             if chapter < 1 or chapter > len(chapters_meta):
-                yield "data: error Chapter index out of range.\n\n"
+                yield sse("error Chapter index out of range.")
                 return
             work_dir = chapter_dir_path(out_dir, chapter, len(chapters_meta))
         else:
@@ -211,11 +300,11 @@ def run_compile(content_hash: str, chapter: int | None = None):
 
         speakers = read_speakers(out_dir)
         annotated_text = (work_dir / "annotated.txt").read_text(encoding="utf-8")
-        segments = _parse_segments(annotated_text)
+        segments = _parse_segments(annotated_text, roster=speaker_roster(speakers))
         total = len(segments)
 
         if total == 0:
-            yield "data: done\n\n"
+            yield sse("done")
             return
 
         pad_files = len(str(total))
@@ -223,86 +312,86 @@ def run_compile(content_hash: str, chapter: int | None = None):
         compiled_dir = work_dir / "compiled"
         compiled_dir.mkdir(exist_ok=True)
 
-        get_chatterbox_model()
-
-        speaker_wavs = {}
+        # Case-insensitive lookup including aliases so both "Uncle Vernon" and
+        # "Vernon Dursley" resolve to uncle_vernon.wav.
+        speaker_wavs_ci = {}
         narrator_wav = None
         for speaker in speakers:
             name = speaker["name"]
             wav_path = voices_dir / f"{slugify_name(name)}.wav"
-            if wav_path.exists():
-                speaker_wavs[name] = wav_path
-                if name == "NARRATOR":
-                    narrator_wav = wav_path
-            else:
+            if not wav_path.exists():
                 logger.warning("No WAV for speaker %r (expected %s)", name, wav_path)
-
-        logger.info("speaker_wavs keys: %s", list(speaker_wavs.keys()))
-        # Build case-insensitive lookup including aliases so both "Uncle Vernon"
-        # and "Vernon Dursley" resolve to uncle_vernon.wav
-        speaker_wavs_ci = {}
-        for speaker in speakers:
-            name = speaker["name"]
-            if name in speaker_wavs:
-                wav = speaker_wavs[name]
-                speaker_wavs_ci[name.lower()] = wav
-                for alias in speaker.get("aliases", []):
-                    speaker_wavs_ci[alias.lower()] = wav
+                continue
+            speaker_wavs_ci[name.lower()] = wav_path
+            for alias in speaker.get("aliases", []):
+                speaker_wavs_ci[alias.lower()] = wav_path
+            if name == "NARRATOR":
+                narrator_wav = wav_path
 
         if narrator_wav is None:
-            yield "data: error Narrator voice file not found. Generate voices first.\n\n"
+            yield sse("error Narrator voice file not found. Generate voices first.")
             return
 
+        get_chatterbox_model()
+
         # Warn upfront about any speakers whose voice files are missing
-        all_speakers = read_speakers(out_dir)
         missing_voices = [
-            s["name"] for s in all_speakers
+            s["name"] for s in speakers
             if s["name"] != "NARRATOR" and s["name"].lower() not in speaker_wavs_ci
         ]
         if missing_voices:
-            yield f"data: compile_warning Missing voice files for: {', '.join(missing_voices)}. Using narrator voice as fallback. Regenerate their voices on the results page first.\n\n"
+            yield sse(
+                f"compile_warning Missing voice files for: {', '.join(missing_voices)}. "
+                "Using narrator voice as fallback. Regenerate their voices on the "
+                "results page first."
+            )
 
         pending_wavs = []
+        batches = _voice_batches(segments, speaker_wavs_ci, narrator_wav)
+        logger.info("compiling %d segments in %d voice batches", total, len(batches))
 
-        for i, segment in enumerate(segments, start=1):
-            try:
-                speaker_key = segment["speaker"].lower()
-                ref_wav = speaker_wavs_ci.get(speaker_key, narrator_wav)
-                slug = slugify_name(segment["speaker"])
-                logger.info("segment %d: speaker=%r ref=%s", i, segment["speaker"], ref_wav.name)
+        done = 0
+        for ref_wav, batch in batches:
+            for i, segment in batch:
+                try:
+                    slug = slugify_name(segment["speaker"])
+                    logger.info("segment %d: speaker=%r ref=%s", i, segment["speaker"], ref_wav.name)
 
-                exaggeration = _MOOD_EXAGGERATION.get(segment.get("mood", "").lower(), 0.5)
-                wav, sr = synthesize_line(segment["text"], ref_wav, exaggeration=exaggeration)
-                filename = f"{str(i).zfill(pad_files)}_{slug}.wav"
-                wav_path = compiled_dir / filename
-                sf.write(str(wav_path), wav, sr)
-                pending_wavs.append(wav_path)
-            except Exception as exc:
-                logger.exception("Failed to synthesize segment %d", i)
-                yield f"data: compile_warning Segment {i} failed: {exc}\n\n"
+                    exaggeration = _MOOD_EXAGGERATION.get(segment.get("mood", "").lower(), 0.5)
+                    wav, sr = synthesize_line(segment["text"], ref_wav, exaggeration=exaggeration)
+                    filename = f"{str(i).zfill(pad_files)}_{slug}.wav"
+                    wav_path = compiled_dir / filename
+                    sf.write(str(wav_path), wav, sr)
+                    pending_wavs.append(wav_path)
+                except Exception as exc:
+                    logger.exception("Failed to synthesize segment %d", i)
+                    yield sse(f"compile_warning Segment {i} failed: {exc}")
 
-            yield f"data: compile_progress {i} {total}\n\n"
+                done += 1
+                yield sse(f"compile_progress {done} {total}")
 
-            if len(pending_wavs) == CONVERT_BATCH_SIZE:
-                yield f"data: compile_converting {len(pending_wavs)}\n\n"
-                for p in _convert_batch(pending_wavs):
-                    yield f"data: compile_warning Could not convert {p.name} to MP3\n\n"
-                pending_wavs = []
+                if len(pending_wavs) == CONVERT_BATCH_SIZE:
+                    yield sse(f"compile_converting {len(pending_wavs)}")
+                    for p in _convert_batch(pending_wavs):
+                        yield sse(f"compile_warning Could not convert {p.name} to MP3")
+                    pending_wavs = []
 
         if pending_wavs:
-            yield f"data: compile_converting {len(pending_wavs)}\n\n"
+            yield sse(f"compile_converting {len(pending_wavs)}")
             for p in _convert_batch(pending_wavs):
-                yield f"data: compile_warning Could not convert {p.name} to MP3\n\n"
+                yield sse(f"compile_warning Could not convert {p.name} to MP3")
 
-        yield "data: compile_finalizing\n\n"
+        yield sse("compile_finalizing")
         try:
             _concatenate_mp3s(compiled_dir)
         except Exception as exc:
+            # Not "done": the page would announce success with no full.mp3 to play.
             logger.exception("Failed to concatenate MP3s")
-            yield f"data: compile_warning Could not create full.mp3: {exc}\n\n"
+            yield sse(f"error Could not create full.mp3: {exc}")
+            return
 
-        yield "data: done\n\n"
+        yield sse("done")
 
     except Exception as exc:
         logger.exception("Compile pipeline failed")
-        yield f"data: error {exc}\n\n"
+        yield sse(f"error {exc}")

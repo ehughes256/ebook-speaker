@@ -2,8 +2,12 @@ import logging
 
 from reader.chunker import chunk_text
 from reader.llm import extract_speakers, merge_speakers, annotate_chunk
-from reader.output import ensure_output_dir, normalize_speaker_names, write_speakers, write_annotated, read_speakers
-from reader.tts import generate_voice_sample, get_tts_model, slugify_name
+from reader.output import (
+    chapter_dir_path, default_narrator, ensure_output_dir, normalize_speaker_names, read_speakers,
+    write_annotated, write_speakers,
+)
+from reader.sse import sse
+from reader.tts import generate_voice_sample, slugify_name
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +25,7 @@ def _generate_voices(narrator_entry, speakers, voices_dir):
 
     if speakers_for_tts:
         try:
-            get_tts_model()
-            yield "data: voices_start\n\n"
+            yield sse("voices_start")
             total_voices = len(speakers_for_tts)
             for i, speaker in enumerate(speakers_for_tts, start=1):
                 try:
@@ -30,11 +33,11 @@ def _generate_voices(narrator_entry, speakers, voices_dir):
                     generate_voice_sample(speaker, voices_dir)
                 except Exception as exc:
                     logger.exception("Failed to generate voice for %s", speaker["name"])
-                    yield f"data: voice_warning Failed voice for {speaker['name']}: {exc}\n\n"
-                yield f"data: voice_progress {i} {total_voices}\n\n"
+                    yield sse(f"voice_warning Failed voice for {speaker['name']}: {exc}")
+                yield sse(f"voice_progress {i} {total_voices}")
         except Exception as exc:
             logger.exception("Voice generation unavailable")
-            yield f"data: voice_warning Voice generation unavailable: {exc}\n\n"
+            yield sse(f"voice_warning Voice generation unavailable: {exc}")
     else:
         logger.info("All voices already exist, skipping Pass 3")
 
@@ -42,7 +45,7 @@ def _generate_voices(narrator_entry, speakers, voices_dir):
 def run_pipeline(content_hash: str, text: str, title: str):
     """Generator that runs the three-pass pipeline and yields SSE event strings."""
     try:
-        yield "data: parsing\n\n"
+        yield sse("parsing")
 
         out_dir = ensure_output_dir(content_hash)
         voices_dir = out_dir / "voices"
@@ -58,23 +61,25 @@ def run_pipeline(content_hash: str, text: str, title: str):
             merged_speakers = [s for s in all_existing if s["name"] != "NARRATOR"]
             narrator_entry = next(
                 (s for s in all_existing if s["name"] == "NARRATOR"),
-                {"name": "NARRATOR", "sex": "unknown", "age": "unknown", "traits": ""},
+                default_narrator(),
             )
-            yield "data: chunk_progress 1 1\n\n"
+            yield sse("chunk_progress 1 1")
         else:
-            narrator_entry = {"name": "NARRATOR", "sex": "unknown", "age": "unknown", "traits": ""}
+            narrator_entry = default_narrator()
             chunks = chunk_text(text)
             total = len(chunks)
 
             # Pass 1: extract speakers from each chunk
             per_chunk_speakers = []
-            for chunk in chunks:
+            for ci, chunk in enumerate(chunks, start=1):
                 try:
                     speakers = extract_speakers(chunk)
                 except Exception:
                     logger.exception("extract_speakers failed for a chunk — treating as no speakers")
                     speakers = []
                 per_chunk_speakers.append(speakers)
+                # Pass 1 can run for minutes; events are what refresh the claim heartbeat.
+                yield sse(f"extract_progress {ci} {total}")
             merged_speakers = merge_speakers(per_chunk_speakers)
             for s in merged_speakers:
                 s.setdefault("aliases", [])
@@ -87,10 +92,10 @@ def run_pipeline(content_hash: str, text: str, title: str):
                     annotated = annotate_chunk(chunk, merged_speakers, chunk_index=i)
                 except Exception as exc:
                     logger.exception("annotate_chunk failed for chunk %d — falling back to raw narration", i)
-                    yield f"data: warning Annotation failed for chunk {i}: {exc}\n\n"
+                    yield sse(f"warning Annotation failed for chunk {i}: {exc}")
                     annotated = f"[NARRATOR] {chunk['content']}"
                 annotated_chunks.append(annotated)
-                yield f"data: chunk_progress {i} {total}\n\n"
+                yield sse(f"chunk_progress {i} {total}")
 
             annotated_chunks = normalize_speaker_names(annotated_chunks, merged_speakers)
             write_speakers(merged_speakers, out_dir)
@@ -99,10 +104,10 @@ def run_pipeline(content_hash: str, text: str, title: str):
         # Pass 3: generate voices, skipping any that already exist
         yield from _generate_voices(narrator_entry, merged_speakers, voices_dir)
 
-        yield "data: done\n\n"
+        yield sse("done")
 
     except Exception as exc:
-        yield f"data: error {exc}\n\n"
+        yield sse(f"error {exc}")
 
 
 def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
@@ -113,7 +118,6 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
         voices_dir = out_dir / "voices"
         voices_dir.mkdir(exist_ok=True)
         total_chapters = len(chapters)
-        pad = max(2, len(str(total_chapters)))
 
         # Load existing speakers (preserving any custom NARRATOR attributes)
         logger.info("run_book_pipeline loading existing speakers for %s", content_hash)
@@ -121,16 +125,16 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
             all_existing = read_speakers(out_dir)
             narrator_entry = next(
                 (s for s in all_existing if s["name"] == "NARRATOR"),
-                {"name": "NARRATOR", "sex": "unknown", "age": "unknown", "traits": ""},
+                default_narrator(),
             )
             known_speakers = [s for s in all_existing if s["name"] != "NARRATOR"]
         else:
-            narrator_entry = {"name": "NARRATOR", "sex": "unknown", "age": "unknown", "traits": ""}
+            narrator_entry = default_narrator()
             known_speakers = []
 
         for i, chapter in enumerate(chapters, start=1):
             chapter_title = chapter["title"]
-            chapter_dir = out_dir / "chapters" / str(i).zfill(pad)
+            chapter_dir = chapter_dir_path(out_dir, i, total_chapters)
             chapter_dir.mkdir(parents=True, exist_ok=True)
 
             logger.info("run_book_pipeline chapter %d/%d starting: %r", i, total_chapters, chapter_title)
@@ -147,8 +151,7 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
             else:
                 chapter_text = raw_path.read_text(encoding="utf-8")
 
-            safe_title = chapter_title.replace("\n", " ").replace("\r", "")
-            yield f"data: chapter_start {i} {total_chapters} {safe_title}\n\n"
+            yield sse(f"chapter_start {i} {total_chapters} {chapter_title}")
 
             logger.info("run_book_pipeline chapter %d text loaded: %d chars", i, len(chapter_text))
             annotated_path = chapter_dir / "annotated.txt"
@@ -161,7 +164,7 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
                         (s for s in current if s["name"] == "NARRATOR"), narrator_entry
                     )
                     known_speakers = [s for s in current if s["name"] != "NARRATOR"]
-                yield "data: chunk_progress 1 1\n\n"
+                yield sse("chunk_progress 1 1")
             else:
                 # Pass 1: extract speakers, merge into cumulative list
                 logger.info("run_book_pipeline chapter %d Pass 1: chunking text", i)
@@ -178,6 +181,7 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
                         speakers = []
                     logger.info("run_book_pipeline chapter %d Pass 1: chunk %d/%d done, found %d speakers", i, ci, chapter_total, len(speakers))
                     per_chunk_speakers.append(speakers)
+                    yield sse(f"extract_progress {ci} {chapter_total}")
 
                 merged_chapter = merge_speakers(per_chunk_speakers)
                 known_names_lower = {s["name"].lower() for s in known_speakers}
@@ -206,10 +210,10 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
                         annotated = annotate_chunk(chunk, known_speakers, chunk_index=j)
                     except Exception as exc:
                         logger.exception("run_book_pipeline chapter %d Pass 2: annotate_chunk %d/%d failed — falling back to raw narration", i, j, chapter_total)
-                        yield f"data: warning Annotation failed for chapter {i} chunk {j}: {exc}\n\n"
+                        yield sse(f"warning Annotation failed for chapter {i} chunk {j}: {exc}")
                         annotated = f"[NARRATOR] {chunk['content']}"
                     annotated_chunks.append(annotated)
-                    yield f"data: chunk_progress {j} {chapter_total}\n\n"
+                    yield sse(f"chunk_progress {j} {chapter_total}")
 
                 annotated_chunks = normalize_speaker_names(annotated_chunks, known_speakers)
                 write_annotated(annotated_chunks, chapter_dir)
@@ -226,10 +230,10 @@ def run_book_pipeline(content_hash: str, chapters: list[dict], title: str):
             # Pass 3: generate voices only for speakers without an existing WAV
             yield from _generate_voices(narrator_entry, known_speakers, voices_dir)
 
-            yield f"data: chapter_done {i} {total_chapters}\n\n"
+            yield sse(f"chapter_done {i} {total_chapters}")
 
-        yield "data: done\n\n"
+        yield sse("done")
 
     except Exception as exc:
         logger.exception("Book pipeline failed")
-        yield f"data: error {exc}\n\n"
+        yield sse(f"error {exc}")

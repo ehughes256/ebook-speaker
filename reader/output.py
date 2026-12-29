@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import tempfile
@@ -6,13 +7,43 @@ from django.conf import settings as django_settings
 
 
 _LINE_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)")
+_TAG_RE = re.compile(r"\[([^\]|]+?)((?:\s*\|[^\]]*)?)\]")
 _SPEAKER_TAG_RE = re.compile(r"^([^|]+?)(?:\s*\|\s*(?:mood=)?(.+))?$")
 
 
+def default_narrator() -> dict:
+    """A fresh NARRATOR entry for books whose speakers.txt has none."""
+    return {"name": "NARRATOR", "sex": "unknown", "age": "unknown", "traits": ""}
+
+
 def chapter_dir_path(out_dir: Path, chapter_index: int, total_chapters: int) -> Path:
-    """Return the path to a chapter directory, zero-padded consistently with run_book_pipeline."""
+    """Return the path to a chapter directory, zero-padded for the book's chapter count.
+
+    Every chapter path in the app must come from here — the padding is what makes a
+    directory written by one pass findable by the next, so a second copy of this rule
+    is a bug waiting to diverge.
+    """
     pad = max(2, len(str(total_chapters)))
     return out_dir / "chapters" / str(chapter_index).zfill(pad)
+
+
+def load_chapters(out_dir: Path) -> list[dict] | None:
+    """Return the parsed chapters.json list, or None if the book has no chapters.json.
+
+    The single reader of that file; a book with no chapters.json is single-document.
+    Malformed JSON raises rather than masquerading as a single-document book.
+    """
+    chapters_path = out_dir / "chapters.json"
+    if not chapters_path.exists():
+        return None
+    return json.loads(chapters_path.read_text(encoding="utf-8"))
+
+
+def write_chapters(out_dir: Path, chapters_meta: list[dict]) -> None:
+    """Write chapters.json. Metadata only — chapter texts live in per-chapter raw.txt."""
+    _atomic_write_text(
+        out_dir / "chapters.json", json.dumps(chapters_meta, ensure_ascii=False)
+    )
 
 
 def ensure_output_dir(content_hash: str) -> Path:
@@ -107,7 +138,7 @@ def _speaker_to_line(s: dict) -> str:
 def write_speakers(speakers: list[dict], out_dir: Path) -> None:
     narrator = next(
         (s for s in speakers if s["name"] == "NARRATOR"),
-        {"name": "NARRATOR", "sex": "unknown", "age": "unknown"},
+        default_narrator(),
     )
     others = [s for s in speakers if s["name"] != "NARRATOR"]
     lines = [_speaker_to_line(s) for s in [narrator] + others]
@@ -121,8 +152,6 @@ def normalize_speaker_names(annotated_chunks: list[str], speakers: list[dict]) -
         lookup[s["name"].lower()] = s["name"]
         for alias in s.get("aliases", []):
             lookup[alias.lower()] = s["name"]
-
-    _TAG_RE = re.compile(r"\[([^\]|]+?)((?:\s*\|[^\]]*)?)\]")
 
     def _replace(m: re.Match) -> str:
         raw_name = m.group(1).strip()
@@ -154,8 +183,7 @@ def update_speaker_attrs(out_dir: Path, slug: str, sex: str, age: str, nationali
             break
     if not found:
         return False
-    lines = [_speaker_to_line(s) for s in speakers]
-    _atomic_write_text(out_dir / "speakers.txt", "\n".join(lines))
+    write_speakers(speakers, out_dir)
     return True
 
 

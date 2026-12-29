@@ -3,7 +3,7 @@ import pytest
 import soundfile as sf
 from pathlib import Path
 from unittest.mock import patch, MagicMock, call
-from reader.compile import run_compile, _convert_batch, _convert_to_mp3, _parse_segments, _split_mixed_segment, _has_mixed_content, _concat_list_entry, _concatenate_mp3s, _MOOD_EXAGGERATION
+from reader.compile import run_compile, _convert_batch, _convert_to_mp3, _parse_segments, _split_mixed_segment, _has_mixed_content, _concat_list_entry, _concatenate_mp3s, _MOOD_EXAGGERATION, speaker_roster, _voice_batches
 
 
 CONTENT_HASH = "abc123"
@@ -53,7 +53,8 @@ def _mock_synthesize(text, ref_wav_path, exaggeration=0.5):
 def test_compile_yields_done(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
-    events = list(run_compile(CONTENT_HASH))
+    with patch("reader.compile._concatenate_mp3s"):
+        events = list(run_compile(CONTENT_HASH))
     assert any("done" in e for e in events)
 
 
@@ -98,7 +99,8 @@ def test_compile_falls_back_to_narrator_for_missing_speaker_wav(mock_model, mock
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
     (out_dir / "voices" / "alice.wav").unlink()
-    events = list(run_compile(CONTENT_HASH))
+    with patch("reader.compile._concatenate_mp3s"):
+        events = list(run_compile(CONTENT_HASH))
     assert any("done" in e for e in events)
 
 
@@ -109,7 +111,27 @@ def test_compile_emits_warning_on_line_failure_and_continues(mock_synth, mock_mo
     _setup_output_dir(tmp_path)
     events = list(run_compile(CONTENT_HASH))
     assert any("compile_warning" in e for e in events)
-    assert any("done" in e for e in events)
+    # Every line failed, so there is no audio: that is an error, not "done".
+    assert any("error Could not create full.mp3" in e for e in events)
+    assert not any("data: done" in e for e in events)
+
+
+@patch("reader.compile._convert_batch", return_value=[])
+@patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
+@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+def test_compile_refuses_a_second_run_of_the_same_book(mock_model, mock_synth, mock_convert, tmp_path, settings):
+    settings.OUTPUTS_DIR = tmp_path
+    _setup_output_dir(tmp_path)
+    first = run_compile(CONTENT_HASH)
+    next(first)  # first run now holds the slot
+    try:
+        second = list(run_compile(CONTENT_HASH))
+        assert any("already running" in e for e in second)
+    finally:
+        first.close()
+    # Released on close, so a later run is allowed again.
+    with patch("reader.compile._concatenate_mp3s"):
+        assert any("data: done" in e for e in run_compile(CONTENT_HASH))
 
 
 def test_compile_yields_error_when_chatterbox_model_unavailable(tmp_path, settings):
@@ -177,6 +199,74 @@ def test_compile_yields_converting_event_before_batch(mock_model, mock_synth, mo
     assert any("compile_converting" in e for e in events)
 
 
+# --- Per-voice batching (one voice load per chapter instead of one per segment) ---
+
+@patch("reader.compile._convert_batch", return_value=[])
+@patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
+@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+def test_compile_synthesizes_all_of_one_voice_before_switching(mock_model, mock_synth, mock_convert, tmp_path, settings):
+    settings.OUTPUTS_DIR = tmp_path
+    out_dir = _setup_output_dir(tmp_path)
+    (out_dir / "annotated.txt").write_text(
+        '[NARRATOR] It was quiet.\n'
+        '[ALICE | mood=nervous] "Hello?"\n'
+        '[NARRATOR] No answer came.\n'
+        '[ALICE | mood=angry] "Anyone?"',
+        encoding="utf-8",
+    )
+    list(run_compile(CONTENT_HASH))
+    refs = [c[0][1].name for c in mock_synth.call_args_list]
+    assert refs == ["narrator.wav", "narrator.wav", "alice.wav", "alice.wav"]
+
+
+@patch("reader.compile._convert_batch", return_value=[])
+@patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
+@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+def test_compile_numbers_batched_wavs_in_reading_order(mock_model, mock_synth, mock_convert, tmp_path, settings):
+    settings.OUTPUTS_DIR = tmp_path
+    out_dir = _setup_output_dir(tmp_path)
+    (out_dir / "annotated.txt").write_text(
+        '[NARRATOR] It was quiet.\n'
+        '[ALICE | mood=nervous] "Hello?"\n'
+        '[NARRATOR] No answer came.',
+        encoding="utf-8",
+    )
+    list(run_compile(CONTENT_HASH))
+    # Grouping reorders synthesis but not the numbering that _concatenate_mp3s sorts on.
+    files = sorted(f.name for f in (tmp_path / CONTENT_HASH / "compiled").iterdir())
+    assert files == ["1_narrator.wav", "2_alice.wav", "3_narrator.wav"]
+
+
+@patch("reader.compile._convert_batch", return_value=[])
+@patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
+@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+def test_compile_progress_counts_up_to_total(mock_model, mock_synth, mock_convert, tmp_path, settings):
+    settings.OUTPUTS_DIR = tmp_path
+    out_dir = _setup_output_dir(tmp_path)
+    (out_dir / "annotated.txt").write_text(
+        '[NARRATOR] One.\n[ALICE] "Two."\n[NARRATOR] Three.',
+        encoding="utf-8",
+    )
+    events = [e for e in run_compile(CONTENT_HASH) if "compile_progress" in e]
+    assert [e.split()[-2:] for e in events] == [["1", "3"], ["2", "3"], ["3", "3"]]
+
+
+def test_voice_batches_groups_by_resolved_wav():
+    narrator = Path("/voices/narrator.wav")
+    alice = Path("/voices/alice.wav")
+    segments = [
+        {"speaker": "NARRATOR", "mood": "", "text": "a"},
+        {"speaker": "Alice", "mood": "", "text": "b"},
+        {"speaker": "NARRATOR", "mood": "", "text": "c"},
+        # No voice file for BOB, so he falls back into the narrator's batch.
+        {"speaker": "BOB", "mood": "", "text": "d"},
+    ]
+    batches = _voice_batches(segments, {"narrator": narrator, "alice": alice}, narrator)
+    assert [ref for ref, _ in batches] == [narrator, alice]
+    assert [i for i, _ in batches[0][1]] == [1, 3, 4]
+    assert [i for i, _ in batches[1][1]] == [2]
+
+
 def test_has_mixed_content_true_when_substantial_unquoted():
     assert _has_mixed_content("CAPTAIN MARKOF",
                               '"Is that all?" asked the captain impatiently, without turning his head.')
@@ -204,8 +294,10 @@ def test_split_mixed_segment_uses_llm_for_complex_case():
 
 
 def test_split_mixed_segment_curly_quotes():
-    parts = _split_mixed_segment("CAPTAIN MARKOF", "curious",
-                                 '\u201cIs it you?\u201d said the captain, bending his head back. \u201cWhat is it?\u201d')
+    # LLM unavailable -> exercises the regex fallback instead of a real API call.
+    with patch("reader.compile.split_segment", side_effect=RuntimeError("API down")):
+        parts = _split_mixed_segment("CAPTAIN MARKOF", "curious",
+                                     '\u201cIs it you?\u201d said the captain, bending his head back. \u201cWhat is it?\u201d')
     assert len(parts) == 3
     assert parts[0]["speaker"] == "CAPTAIN MARKOF"
     assert parts[0]["text"] == '\u201cIs it you?\u201d'
@@ -372,3 +464,78 @@ def test_concatenate_mp3s_writes_escaped_filelist(tmp_path):
     # Every entry for the quote-bearing dir must be escaped.
     assert "'\\''" in captured["content"]
     assert "Bob's compiled" not in captured["content"]
+
+
+# --- Speaker-tag recognition (incidental brackets must not become speakers) ---
+
+_ROSTER = speaker_roster([
+    {"name": "NARRATOR"},
+    {"name": "Bob", "aliases": ["Robert"]},
+])
+
+
+def test_parse_segments_keeps_editorial_brackets_inline():
+    text = '[NARRATOR] He said [sic] and walked out.\n[Bob | mood=angry] "Stop!"'
+    segments = _parse_segments(text, roster=_ROSTER)
+    assert len(segments) == 2
+    # "[sic]" is not a speaker: the bracketed word stays in the narration and the
+    # rest of the sentence keeps its correct speaker.
+    assert segments[0] == {
+        "speaker": "NARRATOR", "mood": "", "text": "He said [sic] and walked out.",
+    }
+    assert segments[1] == {"speaker": "Bob", "mood": "angry", "text": '"Stop!"'}
+
+
+def test_parse_segments_does_not_invent_speaker_from_brackets():
+    text = "[NARRATOR] The manuscript [folio 12v] was torn."
+    segments = _parse_segments(text, roster=_ROSTER)
+    assert [s["speaker"] for s in segments] == ["NARRATOR"]
+
+
+def test_parse_segments_recognizes_alias_tags():
+    segments = _parse_segments('[Robert | sad] "Oh."', roster=_ROSTER)
+    assert segments[0]["speaker"] == "Robert"
+    assert segments[0]["mood"] == "sad"
+
+
+def test_parse_segments_is_case_insensitive_about_roster():
+    segments = _parse_segments('[bob | calm] "Hm."', roster=_ROSTER)
+    assert segments[0]["speaker"] == "bob"
+
+
+def test_parse_segments_with_roster_still_splits_same_line_tags():
+    roster = speaker_roster([{"name": "NARRATOR"}, {"name": "BROWN"}])
+    text = '[NARRATOR] It was quiet.\n[BROWN | neutral] "Hello," [NARRATOR] he said. [BROWN | formal] "Goodbye."'
+    segments = _parse_segments(text, roster=roster)
+    assert len(segments) == 4
+    assert [s["speaker"] for s in segments] == ["NARRATOR", "BROWN", "NARRATOR", "BROWN"]
+    assert segments[2]["text"] == "he said."
+
+
+def test_parse_segments_preserves_multiline_segment_text():
+    roster = speaker_roster([{"name": "NARRATOR"}, {"name": "BROWN"}])
+    segments = _parse_segments('[NARRATOR] line one\nline two\n[BROWN] "Hi"', roster=roster)
+    assert segments[0]["text"] == "line one\nline two"
+    assert segments[1]["text"] == '"Hi"'
+
+
+def test_parse_segments_without_roster_accepts_every_tag():
+    # Back-compat: no speaker list available means no basis to reject a tag.
+    segments = _parse_segments('[NARRATOR] He said [sic] more.')
+    assert [s["speaker"] for s in segments] == ["NARRATOR", "sic"]
+
+
+def test_parse_segments_skips_unclosed_bracket():
+    roster = speaker_roster([{"name": "NARRATOR"}])
+    # An unclosed "[" must not swallow the following lines up to a later "]".
+    segments = _parse_segments("[NARRATOR] a [ b\n[NARRATOR] c]", roster=roster)
+    assert [s["text"] for s in segments] == ["a [ b", "c]"]
+
+
+def test_speaker_roster_includes_names_and_aliases():
+    roster = speaker_roster([{"name": "Uncle Vernon", "aliases": ["Vernon Dursley"]}])
+    assert roster == {"uncle vernon", "vernon dursley"}
+
+
+def test_speaker_roster_tolerates_missing_aliases():
+    assert speaker_roster([{"name": "Bob"}]) == {"bob"}

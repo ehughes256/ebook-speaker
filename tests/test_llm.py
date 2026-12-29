@@ -1,7 +1,7 @@
 import json
 import pytest
 from unittest.mock import patch, MagicMock
-from reader.llm import extract_speakers, merge_speakers, split_segment
+from reader.llm import _split_at, extract_speakers, merge_speakers, split_segment
 
 
 def _mock_openai_response(content, finish_reason: str = "stop"):
@@ -232,3 +232,51 @@ def test_annotate_chunk_does_not_infinitely_split_on_content_filter():
     # content_filter is not split — exactly one call, partial output kept.
     assert mock_client.chat.completions.create.call_count == 1
     assert "kept" in result
+
+
+def test_split_at_keeps_terminal_period_with_first_half():
+    text = "Alpha beta gamma. Delta epsilon zeta. Eta theta iota."
+    i = _split_at(text)
+    # The period belongs to the sentence it ends, not to the start of the next half.
+    assert text[:i].strip() == "Alpha beta gamma."
+    assert text[i:].strip() == "Delta epsilon zeta. Eta theta iota."
+
+
+def test_split_at_prefers_paragraph_break():
+    text = "First para.\n\nSecond para is a good deal longer than the first one here."
+    i = _split_at(text)
+    assert text[:i].strip() == "First para."
+    assert text[i:].strip() == "Second para is a good deal longer than the first one here."
+
+
+def test_split_at_falls_back_to_midpoint_without_breaks():
+    text = "abcdefgh"
+    assert _split_at(text) == len(text) // 2
+
+
+def test_split_at_never_strands_a_leading_period():
+    # Every split of this text must leave the second half starting on a word.
+    text = ("Sentence one. " * 40).strip()
+    i = _split_at(text)
+    assert not text[i:].strip().startswith(".")
+
+
+def test_recursive_split_halves_carry_no_stray_period():
+    text = ("Sentence one. " * 60).strip()
+    chunk = {"content": text, "context": ""}
+    truncated = _mock_openai_response("[NARRATOR] partial", finish_reason="length")
+    complete = _mock_openai_response("[NARRATOR] done", finish_reason="stop")
+
+    with patch("reader.llm._client") as mock_client:
+        mock_client.chat.completions.create.side_effect = [truncated, complete, complete]
+        annotate_chunk(chunk, SPEAKERS)
+
+    # Inspect the text actually sent to the model on each recursive half.
+    prompts = [
+        call.kwargs["messages"][-1]["content"]
+        for call in mock_client.chat.completions.create.call_args_list[1:]
+    ]
+    assert prompts, "expected recursive calls"
+    for prompt in prompts:
+        body = prompt.split("===== BEGIN TEXT =====")[1].split("===== END TEXT =====")[0]
+        assert not body.strip().startswith(".")

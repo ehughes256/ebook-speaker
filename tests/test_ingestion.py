@@ -246,6 +246,40 @@ def test_split_epub_chapters_toc_skips_short_entries():
     assert chapters[0]["title"] == "Chapter One"
 
 
+def test_split_epub_chapters_nested_toc_expands_children():
+    """Parts with short title pages and numbered chapter sub-entries are all captured."""
+    long_text = "Word " * 150
+    mock_book = _make_epub_mock([
+        ("part1.xhtml", "<html><body><h1>Part One</h1></body></html>"),  # short — no content
+        ("ch1.xhtml", f"<html><body><p>{long_text}</p></body></html>"),
+        ("ch2.xhtml", f"<html><body><p>{long_text}</p></body></html>"),
+        ("part2.xhtml", "<html><body><h1>Part Two</h1></body></html>"),  # short — no content
+        ("ch3.xhtml", f"<html><body><p>{long_text}</p></body></html>"),
+    ])
+    part1_section = MagicMock()
+    part1_section.title = "Part One"
+    part1_section.href = "part1.xhtml"
+    ch1 = MagicMock()
+    ch1.title = "Chapter 1"
+    ch1.href = "ch1.xhtml"
+    ch2 = MagicMock()
+    ch2.title = "Chapter 2"
+    ch2.href = "ch2.xhtml"
+    part2_section = MagicMock()
+    part2_section.title = "Part Two"
+    part2_section.href = "part2.xhtml"
+    ch3 = MagicMock()
+    ch3.title = "Chapter 3"
+    ch3.href = "ch3.xhtml"
+    mock_book.toc = [
+        (part1_section, [ch1, ch2]),
+        (part2_section, [ch3]),
+    ]
+    chapters = _run_epub_split(mock_book)
+    assert len(chapters) == 3
+    assert [c["title"] for c in chapters] == ["Chapter 1", "Chapter 2", "Chapter 3"]
+
+
 # --- Bounded untrusted input (FIX #15) ---
 
 from reader.ingestion import _parse_pdf, save_cover

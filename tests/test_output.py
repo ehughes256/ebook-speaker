@@ -1,7 +1,12 @@
+import json
+
 import pytest
 from pathlib import Path
 from reader.output import (
+    chapter_dir_path,
     ensure_output_dir,
+    load_chapters,
+    write_chapters,
     normalize_speaker_names,
     write_speakers,
     write_annotated,
@@ -186,3 +191,56 @@ def test_write_annotated_leaves_no_tmp_files(tmp_path, settings):
     write_annotated(ANNOTATED_CHUNKS, out_dir)
     leftovers = list(out_dir.glob("*.tmp")) + list(out_dir.glob("annotated.txt.*"))
     assert leftovers == []
+
+
+# --- chapters.json: output.py is the only reader/writer ---
+
+def test_load_chapters_returns_none_when_absent(tmp_path):
+    assert load_chapters(tmp_path) is None
+
+
+def test_write_then_load_chapters_round_trip(tmp_path):
+    meta = [{"index": 1, "title": "Ch 1"}, {"index": 2, "title": "Ch 2"}]
+    write_chapters(tmp_path, meta)
+    assert load_chapters(tmp_path) == meta
+
+
+def test_write_chapters_preserves_non_ascii_titles(tmp_path):
+    meta = [{"index": 1, "title": "Chapitre Un — Café"}]
+    write_chapters(tmp_path, meta)
+    assert load_chapters(tmp_path) == meta
+
+
+def test_write_chapters_leaves_no_tmp_files(tmp_path):
+    write_chapters(tmp_path, [{"index": 1, "title": "Ch 1"}])
+    assert [p.name for p in tmp_path.iterdir()] == ["chapters.json"]
+
+
+def test_load_chapters_raises_on_malformed_json(tmp_path):
+    (tmp_path / "chapters.json").write_text("{not json", encoding="utf-8")
+    # Must not be mistaken for "no chapters.json" — that would silently downgrade a
+    # multi-chapter book to single-document.
+    with pytest.raises(json.JSONDecodeError):
+        load_chapters(tmp_path)
+
+
+# --- chapter_dir_path is the single source of chapter-directory padding ---
+
+@pytest.mark.parametrize("index,total,expected", [
+    (1, 1, "01"),
+    (1, 9, "01"),
+    (7, 12, "07"),
+    (12, 12, "12"),
+    (1, 100, "001"),
+    (100, 100, "100"),
+    (5, 1000, "0005"),
+])
+def test_chapter_dir_path_padding(tmp_path, index, total, expected):
+    assert chapter_dir_path(tmp_path, index, total) == tmp_path / "chapters" / expected
+
+
+def test_chapter_dir_path_padding_is_stable_across_a_book(tmp_path):
+    # Every chapter of one book pads to the same width, so sorted order matches
+    # reading order.
+    widths = {len(chapter_dir_path(tmp_path, i, 120).name) for i in range(1, 121)}
+    assert widths == {3}

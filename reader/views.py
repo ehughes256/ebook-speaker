@@ -1,14 +1,40 @@
-import json
 import logging
 import re
 import shutil
+import time
+from datetime import timedelta
 from pathlib import Path
 
 from django.conf import settings
+from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponseBadRequest, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+
+from reader.ingestion import (
+    compute_hash, normalize_input, split_text_chapters, split_epub_chapters,
+    extract_epub_cover, fetch_openlibrary_cover, save_cover,
+)
+from reader.models import ProcessedBook
+from reader.output import (
+    chapter_dir_path, ensure_output_dir, load_chapters, read_annotated, read_speakers,
+    update_speaker_attrs, write_chapters,
+)
+from reader.pipeline import run_pipeline, run_book_pipeline
+from reader.sse import sse
+from reader.tts import generate_voice_sample, slugify_name
 
 logger = logging.getLogger(__name__)
+
+# A book is claimed by flipping its status to "processing" so two requests can't run
+# the same pipeline. Nothing resets that flag if the process dies mid-run (crash,
+# restart, Ctrl-C), so a running pipeline refreshes updated_at at most every
+# HEARTBEAT_INTERVAL and a "processing" book whose updated_at is older than
+# STALE_PROCESSING_AFTER is treated as abandoned and may be re-claimed. The gap
+# between the two is what keeps a live-but-slow pipeline from being stolen.
+HEARTBEAT_INTERVAL = timedelta(seconds=30)
+STALE_PROCESSING_AFTER = timedelta(minutes=5)
 
 _CONTENT_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _SLUG_RE = re.compile(r"^[a-z0-9_]+$")
@@ -38,22 +64,9 @@ def book_output_dir(content_hash):
     return Path(settings.OUTPUTS_DIR) / content_hash
 
 
-def load_chapters(out_dir):
-    """Return the parsed chapters.json list, or None if absent."""
-    chapters_path = out_dir / "chapters.json"
-    if not chapters_path.exists():
-        return None
-    return json.loads(chapters_path.read_text(encoding="utf-8"))
-
-from reader.ingestion import (
-    compute_hash, normalize_input, split_text_chapters, split_epub_chapters,
-    extract_epub_cover, fetch_openlibrary_cover, save_cover,
-)
-from reader.models import ProcessedBook
-from django.urls import reverse
-from reader.output import chapter_dir_path, ensure_output_dir, read_annotated, read_speakers, update_speaker_attrs
-from reader.pipeline import run_pipeline, run_book_pipeline
-from reader.tts import generate_voice_sample, slugify_name
+def _has_audio(out_dir, chapter_index, total_chapters):
+    """True when a multi-chapter book's chapter has a compiled full.mp3."""
+    return (chapter_dir_path(out_dir, chapter_index, total_chapters) / "compiled" / "full.mp3").exists()
 
 
 def upload_view(request):
@@ -67,9 +80,10 @@ def cover_view(request, content_hash):
     _assert_within_outputs(cover_path)
     if not cover_path.exists():
         raise Http404
-    header = cover_path.read_bytes()[:4]
-    content_type = "image/png" if header[:4] == b"\x89PNG" else "image/jpeg"
-    return FileResponse(cover_path.open("rb"), content_type=content_type)
+    f = cover_path.open("rb")
+    content_type = "image/png" if f.read(4) == b"\x89PNG" else "image/jpeg"
+    f.seek(0)
+    return FileResponse(f, content_type=content_type)
 
 
 def listen_list_view(request):
@@ -80,10 +94,7 @@ def listen_list_view(request):
         chapters_meta = load_chapters(out_dir)
         if chapters_meta is not None:
             n = len(chapters_meta)
-            audio_count = sum(
-                1 for i in range(1, n + 1)
-                if (chapter_dir_path(out_dir, i, n) / "compiled" / "full.mp3").exists()
-            )
+            audio_count = sum(1 for i in range(1, n + 1) if _has_audio(out_dir, i, n))
             if audio_count > 0:
                 available.append({"book": book, "chapter_count": audio_count, "is_multi": True, "has_cover": (out_dir / "cover").exists()})
         else:
@@ -103,7 +114,7 @@ def listen_book_view(request, content_hash):
         chapters = []
         for ch in chapters_meta:
             idx = ch["index"]
-            if (chapter_dir_path(out_dir, idx, n) / "compiled" / "full.mp3").exists():
+            if _has_audio(out_dir, idx, n):
                 chapters.append({
                     "index": idx,
                     "title": ch["title"],
@@ -156,8 +167,13 @@ def process_view(request):
     except ValueError as exc:
         return HttpResponseBadRequest(str(exc))
 
+    # An image-only PDF extracts to nothing; every such file would hash alike and share
+    # one empty book.
+    if not text.strip():
+        return HttpResponseBadRequest("No readable text found (is this a scanned PDF?)")
+
     content_hash = compute_hash(text)
-    book, created = ProcessedBook.objects.get_or_create(
+    book, _ = ProcessedBook.objects.get_or_create(
         content_hash=content_hash,
         defaults={
             "title": title,
@@ -167,28 +183,27 @@ def process_view(request):
     )
 
     out_dir = ensure_output_dir(content_hash)
-    if created:
+    # Keyed on the file, not on the row being new: a request that died between creating
+    # the row and writing raw.txt would otherwise leave the book permanently empty.
+    if not (out_dir / "raw.txt").exists():
         (out_dir / "raw.txt").write_text(text, encoding="utf-8")
-        # Try to find and save cover art
-        cover_path = out_dir / "cover"
-        if not cover_path.exists():
-            cover_bytes = None
-            if input_file and Path(input_file.name).suffix.lower() == ".epub":
-                cover_bytes = extract_epub_cover(file_bytes)
-            if not cover_bytes:
-                cover_bytes = fetch_openlibrary_cover(title)
-            if cover_bytes:
-                save_cover(out_dir, cover_bytes)
+        cover_bytes = None
+        if input_file and Path(input_file.name).suffix.lower() == ".epub":
+            cover_bytes = extract_epub_cover(file_bytes)
+        # Only uploaded files have a real title to search by; for pasted text the "title"
+        # is its first line, which must not be sent to a third party.
+        if not cover_bytes and input_file:
+            cover_bytes = fetch_openlibrary_cover(title)
+        if cover_bytes:
+            save_cover(out_dir, cover_bytes)
 
-    chapters_path = out_dir / "chapters.json"
-    if chapters is not None and len(chapters) > 1 and not chapters_path.exists() and book.status != "done":
-        # Write metadata only — texts go to per-chapter raw.txt files to keep chapters.json small
-        chapters_meta = [{"index": i + 1, "title": c["title"]} for i, c in enumerate(chapters)]
-        chapters_path.write_text(json.dumps(chapters_meta, ensure_ascii=False), encoding="utf-8")
+    already_chaptered = load_chapters(out_dir) is not None
+    if chapters is not None and len(chapters) > 1 and not already_chaptered and book.status != "done":
+        total = len(chapters)
+        write_chapters(out_dir, [{"index": i, "title": c["title"]} for i, c in enumerate(chapters, start=1)])
         # Pre-write chapter raw.txt files so stream_view can read them without the chapter texts
-        pad = max(2, len(str(len(chapters))))
-        for i, c in enumerate(chapters):
-            chapter_dir = out_dir / "chapters" / str(i + 1).zfill(pad)
+        for i, c in enumerate(chapters, start=1):
+            chapter_dir = chapter_dir_path(out_dir, i, total)
             chapter_dir.mkdir(parents=True, exist_ok=True)
             raw_path = chapter_dir / "raw.txt"
             if not raw_path.exists():
@@ -210,9 +225,8 @@ def _has_incomplete_chapters(out_dir: Path) -> bool:
     if chapters_meta is None:
         return not (out_dir / "annotated.txt").exists()
     n = len(chapters_meta)
-    pad = max(2, len(str(n)))
     return any(
-        not (out_dir / "chapters" / str(i).zfill(pad) / "annotated.txt").exists()
+        not (chapter_dir_path(out_dir, i, n) / "annotated.txt").exists()
         for i in range(1, n + 1)
     )
 
@@ -221,6 +235,31 @@ def progress_view(request, content_hash):
     validate_content_hash(content_hash)
     book = get_object_or_404(ProcessedBook, content_hash=content_hash)
     return render(request, "reader/progress.html", {"book": book})
+
+
+def _event_stream_response(generator):
+    """Wrap an SSE generator in a StreamingHttpResponse with buffering disabled."""
+    resp = StreamingHttpResponse(generator, content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+def _claim_for_processing(content_hash):
+    """Claim a book for the pipeline. Returns the number of rows claimed (0 or 1).
+
+    Claimable when pending, failed, or stale-processing (see STALE_PROCESSING_AFTER).
+    updated_at is set explicitly because QuerySet.update() bypasses auto_now, and the
+    staleness check depends on it advancing.
+    """
+    now = timezone.now()
+    return ProcessedBook.objects.filter(
+        Q(content_hash=content_hash)
+        & (
+            Q(status__in=["pending", "failed"])
+            | Q(status="processing", updated_at__lt=now - STALE_PROCESSING_AFTER)
+        )
+    ).update(status="processing", updated_at=now)
 
 
 def stream_view(request, content_hash):
@@ -232,38 +271,34 @@ def stream_view(request, content_hash):
 
     if book.status == "done":
         def _done():
-            yield "data: done\n\n"
-        resp = StreamingHttpResponse(_done(), content_type="text/event-stream")
-        resp["Cache-Control"] = "no-cache"
-        resp["X-Accel-Buffering"] = "no"
-        return resp
-
-    # Atomically claim the book so two concurrent requests can't both run the pipeline.
-    claimed = ProcessedBook.objects.filter(
-        content_hash=content_hash, status__in=["pending", "failed"]
-    ).update(status="processing")
-    if claimed == 0:
-        logger.debug("stream_view could not claim %s (already processing)", content_hash)
-
-        def _busy():
-            yield "data: error Another process is already handling this book.\n\n"
-        resp = StreamingHttpResponse(_busy(), content_type="text/event-stream")
-        resp["Cache-Control"] = "no-cache"
-        resp["X-Accel-Buffering"] = "no"
-        return resp
-    logger.debug("stream_view status saved for %s", content_hash)
+            yield sse("done")
+        return _event_stream_response(_done())
 
     out_dir = book_output_dir(content_hash)
     raw_path = out_dir / "raw.txt"
-    text = raw_path.read_text(encoding="utf-8") if raw_path.exists() else ""
     chapters_meta = load_chapters(out_dir)
+    if chapters_meta is None and not raw_path.exists():
+        def _missing():
+            yield sse("error Book text is missing; upload it again.")
+        return _event_stream_response(_missing())
+
+    # Atomically claim the book so two concurrent requests can't both run the pipeline.
+    # A "processing" book that has stopped heartbeating is abandoned, so re-claim it
+    # rather than leaving the user permanently locked out of their own book.
+    if _claim_for_processing(content_hash) == 0:
+        logger.debug("stream_view could not claim %s (already processing)", content_hash)
+
+        def _busy():
+            yield sse("error Another process is already handling this book.")
+        return _event_stream_response(_busy())
+    logger.debug("stream_view status saved for %s", content_hash)
 
     if chapters_meta is not None:
         logger.debug("stream_view routing to run_book_pipeline, %d chapters for %s", len(chapters_meta), content_hash)
         pipeline_gen = run_book_pipeline(content_hash, chapters_meta, book.title)
     else:
         logger.debug("stream_view routing to run_pipeline for %s", content_hash)
-        pipeline_gen = run_pipeline(content_hash, text, book.title)
+        pipeline_gen = run_pipeline(content_hash, raw_path.read_text(encoding="utf-8"), book.title)
 
     def _event_stream():
         logger.debug("stream_view _event_stream generator started for %s", content_hash)
@@ -272,27 +307,41 @@ def stream_view(request, content_hash):
         logger.debug("stream_view connections closed, beginning pipeline for %s", content_hash)
         success = True
         error_message = ""
+        finished = False
+        last_heartbeat = time.monotonic()
         try:
             for event in pipeline_gen:
                 yield event
                 if event.startswith("data: error"):
                     success = False
                     error_message = event[len("data: error"):].strip()
+                # Signal liveness so this claim is not mistaken for an abandoned one.
+                if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL.total_seconds():
+                    ProcessedBook.objects.filter(content_hash=content_hash).update(
+                        updated_at=timezone.now()
+                    )
+                    last_heartbeat = time.monotonic()
+            finished = True
         except Exception as exc:
+            finished = True
             success = False
             error_message = str(exc)
             logger.exception("stream_view pipeline raised for %s", content_hash)
-            yield f"data: error {exc}\n\n"
-        update_fields = {"status": "done" if success else "failed"}
-        if not success:
-            # error_message is a TextField; guard against absurdly long values.
-            update_fields["error_message"] = error_message[:5000]
-        ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
+            yield sse(f"error {exc}")
+        finally:
+            # Reached without `finished` when the client disconnects: Django closes the
+            # generator with GeneratorExit at a yield, and the book must not stay
+            # "processing" (which locks the user out until the claim goes stale).
+            if not finished:
+                success = False
+                error_message = "Interrupted: the connection closed before the run finished."
+            update_fields = {"status": "done" if success else "failed", "updated_at": timezone.now()}
+            if not success:
+                # error_message is a TextField; guard against absurdly long values.
+                update_fields["error_message"] = error_message[:5000]
+            ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
 
-    resp = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
-    resp["Cache-Control"] = "no-cache"
-    resp["X-Accel-Buffering"] = "no"
-    return resp
+    return _event_stream_response(_event_stream())
 
 
 def delete_view(request, content_hash):
@@ -355,11 +404,7 @@ def chapter_content_view(request, content_hash, chapter):
     annotated_path = chapter_dir / "annotated.txt"
     annotated_lines = read_annotated(chapter_dir) if annotated_path.exists() else []
     has_full_audio = (chapter_dir / "compiled" / "full.mp3").exists()
-    lines_data = [
-        {"type": line["type"], "speaker": line["speaker"], "mood": line["mood"], "text": line["text"]}
-        for line in annotated_lines
-    ]
-    return JsonResponse({"lines": lines_data, "has_full_audio": has_full_audio})
+    return JsonResponse({"lines": annotated_lines, "has_full_audio": has_full_audio})
 
 
 def compile_all_view(request, content_hash):
@@ -373,7 +418,7 @@ def compile_all_view(request, content_hash):
         missing = []
         for ch in chapters_meta:
             idx = ch["index"]
-            if not (chapter_dir_path(out_dir, idx, n) / "compiled" / "full.mp3").exists():
+            if not _has_audio(out_dir, idx, n):
                 missing.append({
                     "index": idx,
                     "title": ch["title"],
@@ -397,16 +442,13 @@ def compile_view(request, content_hash, chapter=None):
     book = get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
     chapter_title = None
     if chapter is not None:
-        out_dir = book_output_dir(content_hash)
-        if not (out_dir / "chapters.json").exists():
+        chapters_meta = load_chapters(book_output_dir(content_hash))
+        if chapters_meta is None:
             raise Http404
-        try:
-            meta = load_chapters(out_dir)
-            match = next((c for c in meta if c["index"] == chapter), None)
-            if match:
-                chapter_title = match["title"]
-        except Exception:
-            pass
+        # .get: the title is cosmetic, so a metadata entry missing "index" should not
+        # take down the page.
+        match = next((c for c in chapters_meta if c.get("index") == chapter), None)
+        chapter_title = match.get("title") if match else None
     return render(request, "reader/compile.html", {"book": book, "chapter": chapter, "chapter_title": chapter_title})
 
 
@@ -415,12 +457,7 @@ def compile_stream_view(request, content_hash, chapter=None):
     get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
     from reader.compile import run_compile
 
-    resp = StreamingHttpResponse(
-        run_compile(content_hash, chapter=chapter), content_type="text/event-stream"
-    )
-    resp["Cache-Control"] = "no-cache"
-    resp["X-Accel-Buffering"] = "no"
-    return resp
+    return _event_stream_response(run_compile(content_hash, chapter=chapter))
 
 
 def voice_view(request, content_hash, slug):
@@ -470,10 +507,7 @@ def results_view(request, content_hash):
         annotated_path = first_chapter_dir / "annotated.txt"
         annotated_lines = read_annotated(first_chapter_dir) if annotated_path.exists() else []
         has_full_audio = (first_chapter_dir / "compiled" / "full.mp3").exists()
-        has_missing_audio = any(
-            not (chapter_dir_path(out_dir, c["index"], n) / "compiled" / "full.mp3").exists()
-            for c in chapters_meta
-        )
+        has_missing_audio = any(not _has_audio(out_dir, c["index"], n) for c in chapters_meta)
         chapters_data = [{"index": c["index"], "title": c["title"]} for c in chapters_meta]
         current_chapter = 1
     else:
