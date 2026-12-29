@@ -52,6 +52,7 @@
     <h1>{{ book.title }}</h1>
   </div>
   <div>
+    <a href="{% url 'reader:m4b' book.content_hash %}">Download M4B</a>
     <a href="{% url 'reader:results' book.content_hash %}">Script</a>
     <a href="{% url 'reader:listen' %}">← Library</a>
     <span class="sleep-anchor">

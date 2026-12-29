@@ -817,3 +817,74 @@ class RunningJobsTest(TestCase):
         response = self.client.post(reverse("reader:delete", args=[self.hash]))
         self.assertEqual(response.status_code, 302)
         self.assertFalse(ProcessedBook.objects.filter(pk=self.book.pk).exists())
+
+
+class M4bViewsTest(TestCase):
+    """The M4B page, its build job, and the download."""
+
+    def setUp(self):
+        import tempfile
+        from reader.output import chapter_dir_path, write_chapters
+        self.hash = compute_hash(f"m4b views {self._testMethodName}")
+        self.book = ProcessedBook.objects.create(
+            content_hash=self.hash, title="My Book", status="done", output_path="x",
+        )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        override = self.settings(OUTPUTS_DIR=tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.out_dir = Path(tmp.name) / self.hash
+        self.out_dir.mkdir()
+        self._chapter_dir_path = chapter_dir_path
+        self._write_chapters = write_chapters
+
+    def _chapters(self, count, compiled):
+        self._write_chapters(self.out_dir, [{"index": i, "title": f"Chapter {i}"} for i in range(1, count + 1)])
+        for i in compiled:
+            d = self._chapter_dir_path(self.out_dir, i, count) / "compiled"
+            d.mkdir(parents=True)
+            (d / "full.mp3").write_bytes(b"x")
+
+    def test_m4b_page_lists_missing_chapters(self):
+        self._chapters(3, compiled=[1])
+        response = self.client.get(reverse("reader:m4b", args=[self.hash]))
+        body = response.content.decode()
+        self.assertIn("Chapter 2", body)
+        self.assertIn("Chapter 3", body)
+        self.assertNotIn("Chapter 1<", body)
+        self.assertIn(reverse("reader:compile_all", args=[self.hash]), body)
+        self.assertNotIn("EventSource", body)
+
+    def test_m4b_page_builds_when_everything_is_compiled(self):
+        self._chapters(2, compiled=[1, 2])
+        body = self.client.get(reverse("reader:m4b", args=[self.hash])).content.decode()
+        self.assertIn(reverse("reader:m4b_stream", args=[self.hash]), body)
+
+    def test_m4b_stream_runs_job(self):
+        def fake(content_hash, title):
+            return iter([sse("m4b_building"), sse("done")])
+        with patch("reader.views.run_m4b", side_effect=fake) as run:
+            response = self.client.get(reverse("reader:m4b_stream", args=[self.hash]))
+            body = b"".join(response.streaming_content).decode()
+        self.assertIn("data: m4b_building", body)
+        self.assertIn("data: done", body)
+        run.assert_called_once_with(self.hash, "My Book")
+        self.assertIsNotNone(jobs.get(("m4b", self.hash)))
+
+    def test_m4b_download_serves_attachment_named_after_book(self):
+        (self.out_dir / "audiobook.m4b").write_bytes(b"m4b-bytes")
+        response = self.client.get(reverse("reader:m4b_download", args=[self.hash]))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('attachment; filename="My Book.m4b"', response["Content-Disposition"])
+        self.assertEqual(b"".join(response.streaming_content), b"m4b-bytes")
+
+    def test_m4b_download_404_when_not_built(self):
+        response = self.client.get(reverse("reader:m4b_download", args=[self.hash]))
+        self.assertEqual(response.status_code, 404)
+
+    def test_listen_page_links_to_m4b(self):
+        (self.out_dir / "compiled").mkdir()
+        (self.out_dir / "compiled" / "full.mp3").write_bytes(b"x")
+        body = self.client.get(reverse("reader:listen_book", args=[self.hash])).content.decode()
+        self.assertIn(reverse("reader:m4b", args=[self.hash]), body)

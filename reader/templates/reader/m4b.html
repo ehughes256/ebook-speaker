@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audiobook — {{ book.title }}</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; padding: 0 20px; text-align: center; }
+  h1 { font-size: 1.4rem; }
+  .status { color: #555; margin: 12px 0 24px; }
+  .missing { text-align: left; color: #555; font-size: 0.9rem; display: inline-block; }
+  .error { color: #c00; font-weight: 600; }
+  .done-msg { display: none; margin-top: 24px; }
+  a { color: #1a1a1a; }
+</style>
+</head>
+<body>
+<h1>{{ book.title }}</h1>
+{% if missing %}
+<p class="status">Every chapter needs compiled audio before the M4B can be built. Missing:</p>
+<ul class="missing">{% for title in missing %}<li>{{ title }}</li>{% endfor %}</ul>
+<p><a href="{% url 'reader:compile_all' book.content_hash %}">Compile all chapters</a></p>
+{% else %}
+<p class="status" id="status-msg">Preparing…</p>
+<div class="done-msg" id="done-msg">
+  <p><a href="{% url 'reader:m4b_download' book.content_hash %}" id="download-link">Download audiobook (M4B)</a></p>
+</div>
+<script>
+const source = new EventSource("{% url 'reader:m4b_stream' book.content_hash %}");
+const statusMsg = document.getElementById('status-msg');
+source.onmessage = function(e) {
+  const data = e.data.trim();
+  if (data === 'm4b_building') {
+    statusMsg.textContent = 'Building the audiobook… this can take a few minutes for a long book.';
+  } else if (data === 'done') {
+    source.close();
+    statusMsg.textContent = 'Ready.';
+    document.getElementById('done-msg').style.display = 'block';
+  } else if (data.startsWith('error ')) {
+    source.close();
+    statusMsg.textContent = '';
+    const span = document.createElement('span');
+    span.className = 'error';
+    span.textContent = 'Error: ' + data.slice(6);
+    statusMsg.appendChild(span);
+  }
+};
+source.onerror = function() {
+  source.close();
+  statusMsg.textContent = 'Connection lost. Reload to check on the build.';
+};
+</script>
+{% endif %}
+<p style="margin-top:32px"><a href="{% url 'reader:listen_book' book.content_hash %}">← Back to listen</a></p>
+</body>
+</html>
