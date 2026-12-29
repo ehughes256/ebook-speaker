@@ -70,6 +70,10 @@ source.onmessage = function(e) {
       ? 'Ch ' + currentChapter + ' — annotating chunk ' + n + ' of ' + total + '...'
       : 'Annotating chunk ' + n + ' of ' + total + '...';
     log.textContent = '';
+  } else if (data.startsWith('extract_progress ')) {
+    const parts = data.split(' ');
+    statusMsg.textContent = (totalChapters > 1 ? 'Ch ' + currentChapter + ' — ' : '') +
+      'Finding speakers, chunk ' + parts[1] + ' of ' + parts[2] + '...';
   } else if (data === 'voices_start') {
     statusMsg.textContent = 'Generating character voices...';
   } else if (data.startsWith('voice_progress ')) {

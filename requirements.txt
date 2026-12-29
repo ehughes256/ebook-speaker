@@ -1,10 +1,11 @@
-django>=5.2,<6.0
-pypdf>=4.3
-ebooklib>=0.18
+django>=6.1.4,<6.2
+pypdf>=6.15,<7
+ebooklib>=0.21
 beautifulsoup4>=4.12
-openai>=1.30
-tiktoken>=0.7
+openai>=2.54,<3
+tiktoken>=0.14
 python-decouple>=3.8
-pytest>=8.0
+pytest>=9.2
 pytest-django>=4.8
 soundfile>=0.12
+elevenlabs>=2.86

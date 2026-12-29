@@ -12,37 +12,33 @@ MOCK_ANNOTATED = '[NARRATOR] It was quiet.\n[ALICE | mood=happy] "Hello."'
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_yields_done(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     settings.OUTPUTS_DIR = tmp_path
     mock_extract.return_value = MOCK_SPEAKERS
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
     events = list(run_book_pipeline("abc123", CHAPTERS, "Test Book"))
     assert any("done" in e for e in events)
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_yields_chapter_start_and_done_events(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     settings.OUTPUTS_DIR = tmp_path
     mock_extract.return_value = MOCK_SPEAKERS
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
     events = list(run_book_pipeline("abc123", CHAPTERS, "Test Book"))
     starts = [e for e in events if "chapter_start" in e]
     dones = [e for e in events if "chapter_done" in e]
@@ -51,19 +47,17 @@ def test_book_pipeline_yields_chapter_start_and_done_events(
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_writes_per_chapter_annotated(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     settings.OUTPUTS_DIR = tmp_path
     mock_extract.return_value = MOCK_SPEAKERS
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
     list(run_book_pipeline("abc123", CHAPTERS, "Test Book"))
     assert mock_write_a.call_count == 2
     dirs_used = [call[0][1] for call in mock_write_a.call_args_list]
@@ -72,19 +66,17 @@ def test_book_pipeline_writes_per_chapter_annotated(
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_passes_known_speakers_to_extract(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     settings.OUTPUTS_DIR = tmp_path
     mock_extract.return_value = MOCK_SPEAKERS
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
     list(run_book_pipeline("abc123", CHAPTERS, "Test Book"))
     # By the time chapter 2 is processed, Alice should be in known_speakers
     # find any call where known_speakers kwarg contains Alice
@@ -97,14 +89,13 @@ def test_book_pipeline_passes_known_speakers_to_extract(
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_dedups_alias_only_matches_across_chapters(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     # Chapter 1 introduces "Alice". Chapter 2 introduces a candidate whose
     # NAME is new ("Allie") but whose ALIAS is "Alice" — i.e. the same person
@@ -115,7 +106,6 @@ def test_book_pipeline_dedups_alias_only_matches_across_chapters(
     # extract_speakers is called once per chunk; one chunk per short chapter.
     mock_extract.side_effect = [ch1_speakers, ch2_speakers]
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
 
     list(run_book_pipeline("abc123", CHAPTERS, "Test Book"))
 
@@ -128,19 +118,17 @@ def test_book_pipeline_dedups_alias_only_matches_across_chapters(
 
 
 @patch("reader.pipeline.generate_voice_sample")
-@patch("reader.pipeline.get_tts_model")
 @patch("reader.pipeline.write_annotated")
 @patch("reader.pipeline.write_speakers")
 @patch("reader.pipeline.annotate_chunk")
 @patch("reader.pipeline.extract_speakers")
 def test_book_pipeline_skips_voice_for_existing_speakers(
     mock_extract, mock_annotate, mock_write_s, mock_write_a,
-    mock_get_model, mock_gen_voice, tmp_path, settings
+    mock_gen_voice, tmp_path, settings
 ):
     settings.OUTPUTS_DIR = tmp_path
     mock_extract.return_value = MOCK_SPEAKERS
     mock_annotate.return_value = MOCK_ANNOTATED
-    mock_get_model.return_value = MagicMock()
     # Pre-create alice.wav so her voice should not be regenerated
     voices_dir = tmp_path / "abc123" / "voices"
     voices_dir.mkdir(parents=True, exist_ok=True)

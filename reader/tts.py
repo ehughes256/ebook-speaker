@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import re
 import threading
@@ -62,6 +63,11 @@ _chatterbox_model = None
 _model_lock = threading.Lock()
 _chatterbox_model_lock = threading.Lock()
 
+# (absolute path, mtime) of the reference WAV currently embedded in _chatterbox_model, or None.
+# mtime is part of the key because regenerating a voice overwrites the same path.
+_chatterbox_ref_wav = None
+_synthesize_lock = threading.Lock()
+
 SAMPLE_TEXT = (
     "That quick beige fox jumped in the air over each thin dog. Look out, I shout, for he's foiled you again, creating chaos."
 )
@@ -72,15 +78,19 @@ def slugify_name(name: str) -> str:
     s = re.sub(r"[\s\-]+", "_", s)
     s = re.sub(r"[^a-z0-9_]", "", s)
     s = re.sub(r"_+", "_", s)
-    return s.strip("_")
+    s = s.strip("_")
+    # Names with no ASCII letters or digits (Анна, 李明) would all share ".wav" and give
+    # an unroutable URL, so fall back to a stable hash of the name.
+    return s or "speaker_" + hashlib.sha1(name.encode()).hexdigest()[:8]
 
 
 def _speaker_attributes(speaker: dict):
     """Return (sex, age, nationality, traits) normalized exactly as the builders need."""
     sex = speaker.get("sex", "unknown")
-    age = speaker.get("age", "unknown")
-    if age and age != "unknown":
-        age = _normalize_age(age) if re.fullmatch(r"\d+", age.strip()) else _sanitise_age(age)
+    # str(): JSON mode can return a bare number, which has no .strip().
+    age = str(speaker.get("age") or "unknown")
+    if age != "unknown":
+        age = _normalize_age(age)
     traits = _normalize_traits(speaker.get("traits", ""))
     nationality = speaker.get("nationality", "")
     return sex, age, nationality, traits
@@ -171,20 +181,43 @@ def get_chatterbox_model():
     return _chatterbox_model
 
 
+def _prepare_voice(model, ref_wav_path: Path) -> None:
+    """Load `ref_wav_path` as the model's current voice, skipping it if already loaded.
+
+    Chatterbox re-embeds the reference clip on every ``generate()`` call given an
+    ``audio_prompt_path`` — measured at ~170ms on an RTX A2000, against ~2.3s to
+    synthesize a short line. Preparing the conditionals once instead lets a run of
+    consecutive lines in the same voice reuse them, trimming roughly that 170ms per
+    segment; see the per-voice batching in `reader/compile.py`, which is what makes
+    those runs long. Changing only `exaggeration` between calls is cheap: Chatterbox
+    swaps the emotion vector and keeps the speaker embedding.
+    """
+    global _chatterbox_ref_wav
+    path = Path(ref_wav_path).absolute()
+    ref = (str(path), path.stat().st_mtime_ns)
+    if ref == _chatterbox_ref_wav and model.conds is not None:
+        return
+    # Cleared first so a failed prepare can't leave a stale path looking cached.
+    _chatterbox_ref_wav = None
+    model.prepare_conditionals(str(path))
+    _chatterbox_ref_wav = ref
+
+
 def synthesize_line(text: str, ref_wav_path: Path, exaggeration: float = 0.5) -> tuple:
     import numpy as np
     model = get_chatterbox_model()
     chunks = _split_text(text)
     wavs = []
-    for chunk in chunks:
-        wav = model.generate(
-            chunk,
-            audio_prompt_path=str(ref_wav_path),
-            exaggeration=exaggeration,
-        )
-        if wav is None or wav.numel() == 0:
-            raise RuntimeError("Chatterbox returned empty audio")
-        wavs.append(wav.squeeze().cpu().numpy())
+    # Which voice is loaded is state on the one shared model, so synthesize a line at
+    # a time: concurrent compiles would otherwise generate against whichever voice the
+    # other one prepared last. They contend for a single GPU regardless.
+    with _synthesize_lock:
+        _prepare_voice(model, ref_wav_path)
+        for chunk in chunks:
+            wav = model.generate(chunk, exaggeration=exaggeration)
+            if wav is None or wav.numel() == 0:
+                raise RuntimeError("Chatterbox returned empty audio")
+            wavs.append(wav.squeeze().cpu().numpy())
     return np.concatenate(wavs), model.sr
 
 
@@ -247,6 +280,7 @@ def _generate_voice_elevenlabs(speaker: dict, voices_dir: Path) -> Path:
             ["ffmpeg", "-y", "-i", tmp_mp3, str(out_path)],
             check=True,
             capture_output=True,
+            timeout=120,
         )
     finally:
         os.unlink(tmp_mp3)

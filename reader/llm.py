@@ -190,15 +190,12 @@ def merge_speakers(all_speakers: list[list[dict]]) -> list[dict]:
     return list(seen.values())
 
 
-_ann_log = _log
-
-
 def _annotate_text(text: str, speaker_list: str, label: str = "") -> tuple[str, str]:
     """Annotate a single text string. Returns (annotated_text, finish_reason)."""
     in_chars = len(text)
     prompt = _ANNOTATE_PROMPT.format(speaker_list=speaker_list, text=text)
     prompt_chars = len(prompt)
-    _ann_log.debug("annotate_text START%s | in=%d chars | prompt=%d chars",
+    _log.debug("annotate_text START%s | in=%d chars | prompt=%d chars",
                    f" [{label}]" if label else "", in_chars, prompt_chars)
 
     choice = _chat(prompt)
@@ -206,7 +203,7 @@ def _annotate_text(text: str, speaker_list: str, label: str = "") -> tuple[str, 
     out_chars = len(content)
     truncated = choice.finish_reason in ("length", "content_filter")
 
-    _ann_log.info(
+    _log.info(
         "annotate_text DONE%s | in=%d chars | out=%d chars | ratio=%.2f | finish=%s%s",
         f" [{label}]" if label else "",
         in_chars, out_chars,
@@ -215,7 +212,7 @@ def _annotate_text(text: str, speaker_list: str, label: str = "") -> tuple[str, 
         " *** TRUNCATED ***" if truncated else "",
     )
     if out_chars < in_chars * 0.5:
-        _ann_log.warning(
+        _log.warning(
             "annotate_text%s output is less than 50%% of input size — content likely missing",
             f" [{label}]" if label else "",
         )
@@ -267,12 +264,17 @@ _MAX_SPLIT_DEPTH = 3
 def _split_at(text: str) -> int:
     """Pick a split point near the middle, preferring paragraph then sentence breaks."""
     mid = len(text) // 2
-    split_at = text.rfind("\n\n", 0, mid)
-    if split_at <= 0:
-        split_at = text.rfind(". ", 0, mid)
-    if split_at <= 0:
-        split_at = mid
-    return split_at
+    paragraph = text.rfind("\n\n", 0, mid)
+    if paragraph > 0:
+        # The second half strips the leading newlines, so splitting on the break
+        # itself loses nothing.
+        return paragraph
+    sentence = text.rfind(". ", 0, mid)
+    if sentence > 0:
+        # +1 keeps the terminal period with the first half; splitting on the period
+        # itself would strand a leading ". " at the start of the second half.
+        return sentence + 1
+    return mid
 
 
 def _annotate_recursive(text: str, speaker_list: str, label: str, depth: int = 0) -> str:
@@ -284,7 +286,7 @@ def _annotate_recursive(text: str, speaker_list: str, label: str, depth: int = 0
     annotated, finish_reason = _annotate_text(text, speaker_list, label)
 
     if finish_reason == "content_filter":
-        _ann_log.warning(
+        _log.warning(
             "annotate_chunk %s stopped on content_filter — keeping partial output (no further split)",
             label,
         )
@@ -297,7 +299,7 @@ def _annotate_recursive(text: str, speaker_list: str, label: str, depth: int = 0
 
     # Truncated by length. Stop subdividing if we've hit the depth or size floor.
     if depth >= _MAX_SPLIT_DEPTH or len(text) <= _MIN_SPLIT_CHARS:
-        _ann_log.warning(
+        _log.warning(
             "annotate_chunk %s still truncated at depth=%d (%d chars) — accepting incomplete output",
             label, depth, len(text),
         )
@@ -305,7 +307,7 @@ def _annotate_recursive(text: str, speaker_list: str, label: str, depth: int = 0
 
     split_at = _split_at(text)
     part_a, part_b = text[:split_at].strip(), text[split_at:].strip()
-    _ann_log.info("annotate_chunk %s split at %d | part_a=%d chars | part_b=%d chars",
+    _log.info("annotate_chunk %s split at %d | part_a=%d chars | part_b=%d chars",
                   label, split_at, len(part_a), len(part_b))
     annotated_a = _annotate_recursive(part_a, speaker_list, label + "a", depth + 1)
     annotated_b = _annotate_recursive(part_b, speaker_list, label + "b", depth + 1)
@@ -323,11 +325,11 @@ def annotate_chunk(chunk: dict, speakers: list[dict], chunk_index: int = 0) -> s
     speaker_list = "\n".join(lines)
 
     text = chunk["content"]
-    _ann_log.info("annotate_chunk %s | %d chars | first 80: %r",
+    _log.debug("annotate_chunk %s | %d chars | first 80: %r",
                   label, len(text), text[:80])
 
     annotated = _annotate_recursive(text, speaker_list, label)
 
-    _ann_log.info("annotate_chunk %s final output | %d chars | last 80: %r",
+    _log.debug("annotate_chunk %s final output | %d chars | last 80: %r",
                   label, len(annotated), annotated[-80:])
     return annotated
