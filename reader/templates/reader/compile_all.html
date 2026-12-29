@@ -99,6 +99,8 @@ function compileNext() {
       var n = parseInt(parts[1]), t = parseInt(parts[2]);
       chBar.style.width = Math.round((n / t) * 100) + '%';
       overallBar.style.width = Math.round(((idx + n / t) / total) * 100) + '%';
+    } else if (data === 'compile_queued') {
+      statusMsg.textContent = 'Waiting for another compile…';
     } else if (data.startsWith('compile_converting ')) {
       statusMsg.textContent = 'Converting to MP3…';
     } else if (data === 'compile_finalizing') {

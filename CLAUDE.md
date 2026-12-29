@@ -155,9 +155,9 @@ sorts by filename to restore reading order; and `synthesize_line` holds
 `tts._synthesize_lock` for the whole line, because which voice is loaded is state on the
 one shared model and concurrent compiles would otherwise generate in each other's voices.
 
-`run_compile` refuses a second concurrent run for the same book/chapter (in-process set):
-two runs share `compiled/` and each deletes the parts the other still needs. A failed join
-yields `error`, not `done`. `tts._prepare_voice` caches the loaded reference WAV by
+Compiles run as queued background jobs (`reader/jobs.py`, one worker, FIFO), so two runs
+never share `compiled/`; a second request for the same book/chapter attaches to the
+queued, running or just-finished job. A failed join yields `error`, not `done`. `tts._prepare_voice` caches the loaded reference WAV by
 (path, mtime), because regenerating a voice overwrites the same path.
 
 `_parse_segments` runs from one `[TAG]` to the next, so a segment may span lines. It

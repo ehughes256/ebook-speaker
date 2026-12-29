@@ -17,6 +17,7 @@ from reader.ingestion import (
     extract_epub_cover, fetch_openlibrary_cover, save_cover,
 )
 from reader import jobs
+from reader.compile import run_compile
 from reader.models import ProcessedBook
 from reader.output import (
     chapter_dir_path, ensure_output_dir, load_chapters, read_annotated, read_speakers,
@@ -461,12 +462,20 @@ def compile_view(request, content_hash, chapter=None):
     return render(request, "reader/compile.html", {"book": book, "chapter": chapter, "chapter_title": chapter_title})
 
 
+def _start_compile_job(content_hash, chapter):
+    """Queue a compile, or attach to the one already queued, running or just finished."""
+    return jobs.start(
+        ("compile", content_hash, chapter),
+        lambda: run_compile(content_hash, chapter=chapter),
+        queued=True,
+        reuse_finished=True,
+    )
+
+
 def compile_stream_view(request, content_hash, chapter=None):
     validate_content_hash(content_hash)
     get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
-    from reader.compile import run_compile
-
-    return _event_stream_response(run_compile(content_hash, chapter=chapter))
+    return _event_stream_response(jobs.follow(_start_compile_job(content_hash, chapter)))
 
 
 def voice_view(request, content_hash, slug):

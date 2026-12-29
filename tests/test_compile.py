@@ -116,24 +116,6 @@ def test_compile_emits_warning_on_line_failure_and_continues(mock_synth, mock_mo
     assert not any("data: done" in e for e in events)
 
 
-@patch("reader.compile._convert_batch", return_value=[])
-@patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
-def test_compile_refuses_a_second_run_of_the_same_book(mock_model, mock_synth, mock_convert, tmp_path, settings):
-    settings.OUTPUTS_DIR = tmp_path
-    _setup_output_dir(tmp_path)
-    first = run_compile(CONTENT_HASH)
-    next(first)  # first run now holds the slot
-    try:
-        second = list(run_compile(CONTENT_HASH))
-        assert any("already running" in e for e in second)
-    finally:
-        first.close()
-    # Released on close, so a later run is allowed again.
-    with patch("reader.compile._concatenate_mp3s"):
-        assert any("data: done" in e for e in run_compile(CONTENT_HASH))
-
-
 def test_compile_yields_error_when_chatterbox_model_unavailable(tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)

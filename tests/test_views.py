@@ -662,3 +662,41 @@ class ChapterPaddingConsistencyTest(TestCase):
             # Removing one chapter's output makes it incomplete again.
             (chapter_dir_path(out_dir, 42, 100) / "annotated.txt").unlink()
             self.assertTrue(views._has_incomplete_chapters(out_dir))
+
+
+class CompileStreamJobTest(TestCase):
+    """compile_stream_view starts (or attaches to) a queued background job."""
+
+    def setUp(self):
+        # Unique per test: the job registry outlives a single test.
+        self.hash = compute_hash(f"compile job {self._testMethodName}")
+        ProcessedBook.objects.create(
+            content_hash=self.hash, title="T", status="done", output_path="x",
+        )
+
+    def _get(self):
+        response = self.client.get(reverse("reader:compile_stream", args=[self.hash]))
+        return b"".join(response.streaming_content).decode()
+
+    def _fake_compile(self, *args, **kwargs):
+        return iter([sse("compile_progress 1 1"), sse("done")])
+
+    def test_compile_stream_runs_as_job(self):
+        with patch("reader.views.run_compile", side_effect=self._fake_compile):
+            body = self._get()
+        self.assertIn("data: compile_queued", body)
+        self.assertIn("data: compile_progress 1 1", body)
+        self.assertIn("data: done", body)
+        self.assertIsNotNone(jobs.get(("compile", self.hash, None)))
+
+    def test_recently_finished_compile_is_replayed_not_rerun(self):
+        with patch("reader.views.run_compile", side_effect=self._fake_compile) as run:
+            self._get()
+            body = self._get()
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("data: done", body)
+
+    def test_compile_stream_requires_a_finished_book(self):
+        ProcessedBook.objects.filter(content_hash=self.hash).update(status="pending")
+        response = self.client.get(reverse("reader:compile_stream", args=[self.hash]))
+        self.assertEqual(response.status_code, 404)
