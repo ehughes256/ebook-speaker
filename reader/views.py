@@ -441,6 +441,11 @@ def compile_all_view(request, content_hash):
         else:
             missing = []
 
+    # Queue them all now, in order, so the work doesn't depend on this page staying open;
+    # the page's script then just attaches to each chapter's stream in turn.
+    for item in missing:
+        _start_compile_job(content_hash, item["index"])
+
     return render(request, "reader/compile_all.html", {
         "book": book,
         "missing": missing,

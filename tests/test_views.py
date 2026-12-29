@@ -700,3 +700,65 @@ class CompileStreamJobTest(TestCase):
         ProcessedBook.objects.filter(content_hash=self.hash).update(status="pending")
         response = self.client.get(reverse("reader:compile_stream", args=[self.hash]))
         self.assertEqual(response.status_code, 404)
+
+
+class CompileAllJobTest(TestCase):
+    """Loading the compile-all page queues every missing chapter, so the work does not
+    depend on the page staying open."""
+
+    def setUp(self):
+        import tempfile
+        from reader.output import chapter_dir_path, write_chapters
+        self.hash = compute_hash(f"compile all {self._testMethodName}")
+        ProcessedBook.objects.create(
+            content_hash=self.hash, title="T", status="done", output_path="x",
+        )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        override = self.settings(OUTPUTS_DIR=tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.out_dir = Path(tmp.name) / self.hash
+        self.out_dir.mkdir()
+        self._chapter_dir_path = chapter_dir_path
+        self.write_chapters = write_chapters
+
+    def _make_chapters(self, count, compiled=()):
+        self.write_chapters(self.out_dir, [{"index": i, "title": f"C{i}"} for i in range(1, count + 1)])
+        for i in compiled:
+            compiled_dir = self._chapter_dir_path(self.out_dir, i, count) / "compiled"
+            compiled_dir.mkdir(parents=True)
+            (compiled_dir / "full.mp3").write_bytes(b"x")
+
+    def _load_page(self):
+        return self.client.get(reverse("reader:compile_all", args=[self.hash]))
+
+    def _fake(self, calls):
+        def run(content_hash, chapter=None):
+            calls.append(chapter)
+            return iter([sse("done")])
+        return run
+
+    def test_compile_all_enqueues_missing_chapters_in_order(self):
+        self._make_chapters(3, compiled=[2])
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+        self.assertEqual(calls, [1, 3])
+        self.assertIsNotNone(jobs.get(("compile", self.hash, 1)))
+        self.assertIsNone(jobs.get(("compile", self.hash, 2)))
+
+    def test_compile_all_twice_does_not_duplicate(self):
+        self._make_chapters(3, compiled=[2])
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+            self._load_page()
+        self.assertEqual(calls, [1, 3])
+
+    def test_compile_all_single_document_book_enqueues_one_job(self):
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+        self.assertEqual(calls, [None])
+        self.assertIsNotNone(jobs.get(("compile", self.hash, None)))
