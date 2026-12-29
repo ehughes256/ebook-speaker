@@ -6,3 +6,9 @@ from django.conf import settings
 def settings_fixture(db, settings):
     """Fixture to provide access to Django settings."""
     return settings
+
+
+@pytest.fixture(autouse=True)
+def _jobs_inline(settings):
+    """Run background jobs synchronously so view tests don't need cross-thread DB access."""
+    settings.JOBS_INLINE = True
