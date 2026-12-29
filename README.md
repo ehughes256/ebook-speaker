@@ -99,6 +99,9 @@ python manage.py runserver
 
 Once every chapter is compiled, the listen page's **Download M4B** builds one audiobook file with chapter markers (needs `ffmpeg`/`ffprobe`). The upload page also lists failed or unstarted books under **Unfinished**, with a Resume link.
 
+Narration uses Chatterbox. `CHATTERBOX_MODEL=turbo` (the default) is about twice as fast but
+ignores the per-line mood; set `CHATTERBOX_MODEL=original` in `.env` to get mood-based delivery.
+
 Processing and compiling run as background jobs inside the server process, so you can
 close the tab and come back; running jobs are listed on the upload page. Use
 `python manage.py runserver --noreload` while jobs are running, because the autoreloader

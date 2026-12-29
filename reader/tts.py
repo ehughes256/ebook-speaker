@@ -171,14 +171,30 @@ def _split_text(text: str) -> list[str]:
     return chunks or [text]
 
 
+def _chatterbox_variant() -> str:
+    """The configured Chatterbox variant: "turbo" (default) or "original"."""
+    from django.conf import settings as django_settings
+    variant = django_settings.CHATTERBOX_MODEL
+    if variant not in ("turbo", "original"):
+        raise ValueError(f'CHATTERBOX_MODEL must be "turbo" or "original", not {variant!r}')
+    return variant
+
+
 def get_chatterbox_model():
     global _chatterbox_model
     if _chatterbox_model is None:
         with _chatterbox_model_lock:
             if _chatterbox_model is None:
-                from chatterbox.tts import ChatterboxTTS
-                _chatterbox_model = ChatterboxTTS.from_pretrained(device="cuda")
+                if _chatterbox_variant() == "turbo":
+                    from chatterbox.tts_turbo import ChatterboxTurboTTS as Model
+                else:
+                    from chatterbox.tts import ChatterboxTTS as Model
+                _chatterbox_model = Model.from_pretrained(device="cuda")
     return _chatterbox_model
+
+
+# Turbo asserts this itself, with a bare AssertionError that names no voice.
+_TURBO_MIN_REFERENCE_SECONDS = 5.0
 
 
 def _prepare_voice(model, ref_wav_path: Path) -> None:
@@ -197,6 +213,15 @@ def _prepare_voice(model, ref_wav_path: Path) -> None:
     ref = (str(path), path.stat().st_mtime_ns)
     if ref == _chatterbox_ref_wav and model.conds is not None:
         return
+    if _chatterbox_variant() == "turbo":
+        import soundfile as sf
+        seconds = sf.info(str(path)).duration
+        if seconds <= _TURBO_MIN_REFERENCE_SECONDS:
+            raise ValueError(
+                f"Reference voice {path.name} is {seconds:.1f}s; Turbo needs a clip longer than "
+                f"{_TURBO_MIN_REFERENCE_SECONDS:.0f} seconds. Regenerate the voice, or set "
+                "CHATTERBOX_MODEL=original."
+            )
     # Cleared first so a failed prepare can't leave a stale path looking cached.
     _chatterbox_ref_wav = None
     model.prepare_conditionals(str(path))
@@ -214,7 +239,9 @@ def synthesize_line(text: str, ref_wav_path: Path, exaggeration: float = 0.5) ->
     with _synthesize_lock:
         _prepare_voice(model, ref_wav_path)
         for chunk in chunks:
-            wav = model.generate(chunk, exaggeration=exaggeration)
+            # Turbo ignores exaggeration (mood) and warns each time it is passed.
+            kwargs = {} if _chatterbox_variant() == "turbo" else {"exaggeration": exaggeration}
+            wav = model.generate(chunk, **kwargs)
             if wav is None or wav.numel() == 0:
                 raise RuntimeError("Chatterbox returned empty audio")
             wavs.append(wav.squeeze().cpu().numpy())

@@ -66,6 +66,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 OPENAI_API_KEY = config("OPENAI_API_KEY", default="")
 OPENAI_MODEL = config("OPENAI_MODEL", default="gpt-5.4-mini")
 ELEVENLABS_API_KEY = config("ELEVENLABS_API_KEY", default="")
+# Narration model: "turbo" (faster, ignores mood/exaggeration) or "original".
+CHATTERBOX_MODEL = config("CHATTERBOX_MODEL", default="turbo")
 OUTPUTS_DIR = BASE_DIR / "outputs"
 
 # Run background jobs synchronously in the caller (tests only).
