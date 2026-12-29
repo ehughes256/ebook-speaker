@@ -213,12 +213,18 @@ def get_voxcpm_model():
     if _voxcpm_model is None:
         with _voxcpm_model_lock:
             if _voxcpm_model is None:
+                import torch
                 from voxcpm import VoxCPM
-                # shortcut: torch.compile is off because it failed to build on the target
-                # machine; turn `optimize` on if that is fixed and compiles are too slow.
-                _voxcpm_model = VoxCPM.from_pretrained(
+                model = VoxCPM.from_pretrained(
                     "openbmb/VoxCPM2", load_denoiser=False, optimize=False
                 )
+                # Only the estimator is compiled: VoxCPM's own `optimize` also compiles
+                # base_lm, which made synthesis slower than no compiling on an RTX A2000.
+                decoder = model.tts_model.feat_decoder
+                # Not mode="reduce-overhead": faster, but the process segfaulted on exit
+                # after two 60-line compiles on a worker thread.
+                decoder.estimator = torch.compile(decoder.estimator, fullgraph=True)
+                _voxcpm_model = model
     return _voxcpm_model
 
 
