@@ -16,6 +16,8 @@ from reader.ingestion import (
     compute_hash, normalize_input, split_text_chapters, split_epub_chapters,
     extract_epub_cover, fetch_openlibrary_cover, save_cover,
 )
+from reader import jobs
+from reader.compile import run_compile
 from reader.models import ProcessedBook
 from reader.output import (
     chapter_dir_path, ensure_output_dir, load_chapters, read_annotated, read_speakers,
@@ -69,9 +71,34 @@ def _has_audio(out_dir, chapter_index, total_chapters):
     return (chapter_dir_path(out_dir, chapter_index, total_chapters) / "compiled" / "full.mp3").exists()
 
 
+def _running_jobs():
+    """Unfinished jobs as {"title", "kind", "url"} rows, for the upload page's "In progress"."""
+    active = jobs.active()
+    titles = dict(
+        ProcessedBook.objects.filter(content_hash__in={j.key[1] for j in active})
+        .values_list("content_hash", "title")
+    )
+    rows = []
+    for job in active:
+        kind, content_hash, *rest = job.key
+        if content_hash not in titles:
+            continue
+        if kind == "process":
+            url = reverse("reader:progress", args=[content_hash])
+        elif rest[0] is None:
+            url = reverse("reader:compile", args=[content_hash])
+        else:
+            url = reverse("reader:compile_chapter", args=[content_hash, rest[0]])
+        rows.append({"title": titles[content_hash], "kind": kind, "url": url})
+    return rows
+
+
 def upload_view(request):
     recent_books = ProcessedBook.objects.filter(status="done").order_by("-created_at")[:10]
-    return render(request, "reader/upload.html", {"recent_books": recent_books})
+    return render(request, "reader/upload.html", {
+        "recent_books": recent_books,
+        "running": _running_jobs(),
+    })
 
 
 def cover_view(request, content_hash):
@@ -262,6 +289,44 @@ def _claim_for_processing(content_hash):
     ).update(status="processing", updated_at=now)
 
 
+def _process_events(content_hash, pipeline_gen):
+    """Yield the pipeline's events while keeping the book's claim alive, and record the
+    final status. Runs on a job thread, so a closed browser tab cannot interrupt it."""
+    success = True
+    error_message = ""
+    finished = False
+    last_heartbeat = time.monotonic()
+    try:
+        for event in pipeline_gen:
+            yield event
+            if event.startswith("data: error"):
+                success = False
+                error_message = event[len("data: error"):].strip()
+            # Signal liveness so this claim is not mistaken for an abandoned one.
+            if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL.total_seconds():
+                ProcessedBook.objects.filter(content_hash=content_hash).update(
+                    updated_at=timezone.now()
+                )
+                last_heartbeat = time.monotonic()
+        finished = True
+    except Exception as exc:
+        finished = True
+        success = False
+        error_message = str(exc)
+        logger.exception("pipeline raised for %s", content_hash)
+        yield sse(f"error {exc}")
+    finally:
+        # Reached without `finished` only if the generator is closed from outside.
+        if not finished:
+            success = False
+            error_message = "Interrupted before the run finished."
+        update_fields = {"status": "done" if success else "failed", "updated_at": timezone.now()}
+        if not success:
+            # error_message is a TextField; guard against absurdly long values.
+            update_fields["error_message"] = error_message[:5000]
+        ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
+
+
 def stream_view(request, content_hash):
     validate_content_hash(content_hash)
     logger.debug("stream_view called for %s", content_hash)
@@ -273,6 +338,12 @@ def stream_view(request, content_hash):
         def _done():
             yield sse("done")
         return _event_stream_response(_done())
+
+    # A finished job is ignored: the book's status is the truth, and following a stale
+    # failed run would block a retry.
+    running = jobs.get(("process", content_hash))
+    if running is not None and not running.finished:
+        return _event_stream_response(jobs.follow(running))
 
     out_dir = book_output_dir(content_hash)
     raw_path = out_dir / "raw.txt"
@@ -287,6 +358,10 @@ def stream_view(request, content_hash):
     # rather than leaving the user permanently locked out of their own book.
     if _claim_for_processing(content_hash) == 0:
         logger.debug("stream_view could not claim %s (already processing)", content_hash)
+        # Lost a race with a request that has just started the job: join it.
+        running = jobs.get(("process", content_hash))
+        if running is not None and not running.finished:
+            return _event_stream_response(jobs.follow(running))
 
         def _busy():
             yield sse("error Another process is already handling this book.")
@@ -300,54 +375,17 @@ def stream_view(request, content_hash):
         logger.debug("stream_view routing to run_pipeline for %s", content_hash)
         pipeline_gen = run_pipeline(content_hash, raw_path.read_text(encoding="utf-8"), book.title)
 
-    def _event_stream():
-        logger.debug("stream_view _event_stream generator started for %s", content_hash)
-        from django.db import close_old_connections
-        close_old_connections()
-        logger.debug("stream_view connections closed, beginning pipeline for %s", content_hash)
-        success = True
-        error_message = ""
-        finished = False
-        last_heartbeat = time.monotonic()
-        try:
-            for event in pipeline_gen:
-                yield event
-                if event.startswith("data: error"):
-                    success = False
-                    error_message = event[len("data: error"):].strip()
-                # Signal liveness so this claim is not mistaken for an abandoned one.
-                if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL.total_seconds():
-                    ProcessedBook.objects.filter(content_hash=content_hash).update(
-                        updated_at=timezone.now()
-                    )
-                    last_heartbeat = time.monotonic()
-            finished = True
-        except Exception as exc:
-            finished = True
-            success = False
-            error_message = str(exc)
-            logger.exception("stream_view pipeline raised for %s", content_hash)
-            yield sse(f"error {exc}")
-        finally:
-            # Reached without `finished` when the client disconnects: Django closes the
-            # generator with GeneratorExit at a yield, and the book must not stay
-            # "processing" (which locks the user out until the claim goes stale).
-            if not finished:
-                success = False
-                error_message = "Interrupted: the connection closed before the run finished."
-            update_fields = {"status": "done" if success else "failed", "updated_at": timezone.now()}
-            if not success:
-                # error_message is a TextField; guard against absurdly long values.
-                update_fields["error_message"] = error_message[:5000]
-            ProcessedBook.objects.filter(content_hash=content_hash).update(**update_fields)
-
-    return _event_stream_response(_event_stream())
+    job = jobs.start(("process", content_hash), lambda: _process_events(content_hash, pipeline_gen))
+    return _event_stream_response(jobs.follow(job))
 
 
 def delete_view(request, content_hash):
     if request.method != "POST":
         return HttpResponseBadRequest("POST required")
     validate_content_hash(content_hash)
+    if jobs.is_active_for(content_hash):
+        # A running thread would keep writing into a deleted directory.
+        return HttpResponseBadRequest("A job is running for this book.")
     book = get_object_or_404(ProcessedBook, content_hash=content_hash)
     book.delete()
     out_dir = book_output_dir(content_hash)
@@ -431,6 +469,11 @@ def compile_all_view(request, content_hash):
         else:
             missing = []
 
+    # Queue them all now, in order, so the work doesn't depend on this page staying open;
+    # the page's script then just attaches to each chapter's stream in turn.
+    for item in missing:
+        _start_compile_job(content_hash, item["index"])
+
     return render(request, "reader/compile_all.html", {
         "book": book,
         "missing": missing,
@@ -452,12 +495,20 @@ def compile_view(request, content_hash, chapter=None):
     return render(request, "reader/compile.html", {"book": book, "chapter": chapter, "chapter_title": chapter_title})
 
 
+def _start_compile_job(content_hash, chapter):
+    """Queue a compile, or attach to the one already queued, running or just finished."""
+    return jobs.start(
+        ("compile", content_hash, chapter),
+        lambda: run_compile(content_hash, chapter=chapter),
+        queued=True,
+        reuse_finished=True,
+    )
+
+
 def compile_stream_view(request, content_hash, chapter=None):
     validate_content_hash(content_hash)
     get_object_or_404(ProcessedBook, content_hash=content_hash, status="done")
-    from reader.compile import run_compile
-
-    return _event_stream_response(run_compile(content_hash, chapter=chapter))
+    return _event_stream_response(jobs.follow(_start_compile_job(content_hash, chapter)))
 
 
 def voice_view(request, content_hash, slug):

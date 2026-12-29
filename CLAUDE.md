@@ -65,6 +65,18 @@ compile the whole book into a single multi-voice MP3 audiobook. Output is
 content-addressed by SHA-256, so re-uploading the same content is an instant cache hit
 and interrupted runs resume.
 
+### Background jobs (`reader/jobs.py`)
+
+`stream_view`, `compile_stream_view` and `compile_all_view` don't run the pipeline in the
+request: they `jobs.start` it on a thread (compiles on one FIFO worker, so one at a time)
+and return `jobs.follow(job)`, which replays the job's recorded events and then follows
+it. Closing the tab ends only the follower. Jobs are in-memory and per-process: they die
+with the server (run `runserver --noreload` while jobs run), and finished jobs are kept
+`jobs.RETENTION` seconds. A process job only attaches to an unfinished job; a compile job
+also attaches to one finished within `RETENTION`. `delete_view` refuses while a job runs,
+and `upload_view` lists running jobs. Tests run jobs inline (`JOBS_INLINE`, set in
+`tests/conftest.py`); thread behaviour is tested with it switched off.
+
 ### Request flow
 
 1. **Upload** (`/`) → POST to `/process/` → computes SHA-256 of normalized text →
@@ -155,9 +167,9 @@ sorts by filename to restore reading order; and `synthesize_line` holds
 `tts._synthesize_lock` for the whole line, because which voice is loaded is state on the
 one shared model and concurrent compiles would otherwise generate in each other's voices.
 
-`run_compile` refuses a second concurrent run for the same book/chapter (in-process set):
-two runs share `compiled/` and each deletes the parts the other still needs. A failed join
-yields `error`, not `done`. `tts._prepare_voice` caches the loaded reference WAV by
+Compiles run as queued background jobs (`reader/jobs.py`, one worker, FIFO), so two runs
+never share `compiled/`; a second request for the same book/chapter attaches to the
+queued, running or just-finished job. A failed join yields `error`, not `done`. `tts._prepare_voice` caches the loaded reference WAV by
 (path, mtime), because regenerating a voice overwrites the same path.
 
 `_parse_segments` runs from one `[TAG]` to the next, so a segment may span lines. It

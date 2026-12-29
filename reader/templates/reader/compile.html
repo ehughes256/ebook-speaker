@@ -57,6 +57,8 @@ source.onmessage = function(e) {
     const p = document.createElement('p');
     p.textContent = '⚠ ' + data.slice('compile_warning '.length);
     warnings.appendChild(p);
+  } else if (data === 'compile_queued') {
+    statusMsg.textContent = 'Waiting for another compile…';
   } else if (data.startsWith('compile_converting ')) {
     const n = parseInt(data.split(' ')[1]);
     statusMsg.textContent = `Converting ${n} file${n === 1 ? '' : 's'} to MP3...`;

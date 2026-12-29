@@ -2,7 +2,6 @@ import logging
 import re
 import shutil
 import subprocess
-import threading
 from pathlib import Path
 
 from django.conf import settings
@@ -251,32 +250,7 @@ def _convert_batch(wav_paths: list[Path]) -> list[Path]:
     return failed
 
 
-# shortcut: in-process only. The Chatterbox model is per-process anyway, so this assumes one
-# server process; use a lockfile if compiles ever run from several.
-_active_compiles: set[tuple] = set()
-_active_compiles_lock = threading.Lock()
-
-
 def run_compile(content_hash: str, chapter: int | None = None):
-    """Run one compile per (book, chapter) at a time.
-
-    Two runs share compiled/ and each deletes the parts the other still needs, so a
-    second request (another tab, an EventSource retry) is refused instead of racing.
-    """
-    key = (content_hash, chapter)
-    with _active_compiles_lock:
-        if key in _active_compiles:
-            yield sse("error A compile for this book is already running.")
-            return
-        _active_compiles.add(key)
-    try:
-        yield from _compile(content_hash, chapter)
-    finally:
-        with _active_compiles_lock:
-            _active_compiles.discard(key)
-
-
-def _compile(content_hash: str, chapter: int | None):
     """Generator that synthesizes each annotated segment with the speaker's cloned voice and yields SSE strings."""
     if shutil.which("ffmpeg") is None:
         yield sse("error ffmpeg not found on PATH.")

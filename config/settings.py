@@ -68,6 +68,9 @@ OPENAI_MODEL = config("OPENAI_MODEL", default="gpt-5.4-mini")
 ELEVENLABS_API_KEY = config("ELEVENLABS_API_KEY", default="")
 OUTPUTS_DIR = BASE_DIR / "outputs"
 
+# Run background jobs synchronously in the caller (tests only).
+JOBS_INLINE = config("JOBS_INLINE", default=False, cast=bool)
+
 MAX_UPLOAD_MB = config("MAX_UPLOAD_MB", default=50, cast=int)
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_MB * 1024 * 1024
 

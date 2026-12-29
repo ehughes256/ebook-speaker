@@ -6,7 +6,9 @@ from pathlib import Path
 from django.test import TestCase, TransactionTestCase, Client
 from django.urls import reverse
 from django.utils import timezone
-from reader import views
+import threading
+
+from reader import jobs, views
 from reader.models import ProcessedBook
 from reader.ingestion import compute_hash
 from reader.sse import sse
@@ -490,25 +492,85 @@ class StreamViewClaimTest(TransactionTestCase):
         response = self.client.get(reverse("reader:stream", args=[self.hash]))
         self.assertIn("data: done", b"".join(response.streaming_content).decode())
 
-    def test_client_disconnect_does_not_leave_book_processing(self):
-        # Django closes the response generator (GeneratorExit at a yield) when the
-        # browser goes away; the book must not stay "processing" and lock the user out.
+    # --- background job behaviour (real threads, so JOBS_INLINE is off) ---
+
+    def _threaded_stream(self, pipeline):
+        """Context: a seeded book whose run_pipeline is `pipeline`, jobs on real threads."""
+        import contextlib
         import tempfile
 
-        def _slow():
-            yield sse("parsing")
-            yield sse("chunk_progress 1 2")
+        @contextlib.contextmanager
+        def _ctx():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with self.settings(OUTPUTS_DIR=tmp_dir, JOBS_INLINE=False):
+                    self._seed_raw(tmp_dir)
+                    with patch("reader.views.run_pipeline", side_effect=lambda *a, **k: pipeline()) as run:
+                        yield run
+        return _ctx()
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            with self.settings(OUTPUTS_DIR=tmp_dir):
-                self._seed_raw(tmp_dir)
-                with patch("reader.views.run_pipeline", return_value=_slow()):
-                    response = self.client.get(reverse("reader:stream", args=[self.hash]))
-                    next(iter(response.streaming_content))
-                    response.close()  # what the server does when the client goes away
-        book = ProcessedBook.objects.get(pk=self.book.pk)
-        self.assertEqual(book.status, "failed")
-        self.assertIn("Interrupted", book.error_message)
+    def _wait_for_job(self):
+        import time
+        job = jobs.get(("process", self.hash))
+        deadline = time.monotonic() + 5
+        while not job.finished and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(job.finished)
+
+    def _gated_pipeline(self, gate):
+        def _pipeline():
+            yield sse("parsing")
+            gate.wait(5)
+            yield sse("chunk_progress 1 1")
+            yield sse("done")
+        return _pipeline
+
+    def test_closing_the_stream_does_not_stop_the_pipeline(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)):
+            response = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(response.streaming_content))
+            response.close()  # what the server does when the browser goes away
+            gate.set()
+            self._wait_for_job()
+        self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "done")
+
+    def test_second_request_attaches_instead_of_refusing(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)) as run:
+            first = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(first.streaming_content))
+            second = self.client.get(reverse("reader:stream", args=[self.hash]))
+            gate.set()
+            body = b"".join(second.streaming_content).decode()
+            b"".join(first.streaming_content)
+            self._wait_for_job()
+        self.assertNotIn("Another process", body)
+        self.assertIn("data: parsing", body)
+        self.assertIn("data: done", body)
+        self.assertEqual(run.call_count, 1)
+
+    def test_reopened_stream_replays_earlier_events(self):
+        gate = threading.Event()
+        with self._threaded_stream(self._gated_pipeline(gate)):
+            first = self.client.get(reverse("reader:stream", args=[self.hash]))
+            next(iter(first.streaming_content))
+            first.close()
+            second = self.client.get(reverse("reader:stream", args=[self.hash]))
+            gate.set()
+            body = b"".join(second.streaming_content).decode()
+            self._wait_for_job()
+        self.assertTrue(body.index("data: parsing") < body.index("data: chunk_progress"))
+
+    def test_failed_job_does_not_block_retry(self):
+        def _failing():
+            yield sse("error x")
+        with self._threaded_stream(_failing) as run:
+            b"".join(self.client.get(reverse("reader:stream", args=[self.hash])).streaming_content)
+            self._wait_for_job()
+            self.assertEqual(ProcessedBook.objects.get(pk=self.book.pk).status, "failed")
+            b"".join(self.client.get(reverse("reader:stream", args=[self.hash])).streaming_content)
+            self._wait_for_job()
+        self.assertEqual(run.call_count, 2)
 
     def test_missing_raw_text_is_an_error_not_an_empty_book(self):
         import tempfile
@@ -600,3 +662,158 @@ class ChapterPaddingConsistencyTest(TestCase):
             # Removing one chapter's output makes it incomplete again.
             (chapter_dir_path(out_dir, 42, 100) / "annotated.txt").unlink()
             self.assertTrue(views._has_incomplete_chapters(out_dir))
+
+
+class CompileStreamJobTest(TestCase):
+    """compile_stream_view starts (or attaches to) a queued background job."""
+
+    def setUp(self):
+        # Unique per test: the job registry outlives a single test.
+        self.hash = compute_hash(f"compile job {self._testMethodName}")
+        ProcessedBook.objects.create(
+            content_hash=self.hash, title="T", status="done", output_path="x",
+        )
+
+    def _get(self):
+        response = self.client.get(reverse("reader:compile_stream", args=[self.hash]))
+        return b"".join(response.streaming_content).decode()
+
+    def _fake_compile(self, *args, **kwargs):
+        return iter([sse("compile_progress 1 1"), sse("done")])
+
+    def test_compile_stream_runs_as_job(self):
+        with patch("reader.views.run_compile", side_effect=self._fake_compile):
+            body = self._get()
+        self.assertIn("data: compile_queued", body)
+        self.assertIn("data: compile_progress 1 1", body)
+        self.assertIn("data: done", body)
+        self.assertIsNotNone(jobs.get(("compile", self.hash, None)))
+
+    def test_recently_finished_compile_is_replayed_not_rerun(self):
+        with patch("reader.views.run_compile", side_effect=self._fake_compile) as run:
+            self._get()
+            body = self._get()
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("data: done", body)
+
+    def test_compile_stream_requires_a_finished_book(self):
+        ProcessedBook.objects.filter(content_hash=self.hash).update(status="pending")
+        response = self.client.get(reverse("reader:compile_stream", args=[self.hash]))
+        self.assertEqual(response.status_code, 404)
+
+
+class CompileAllJobTest(TestCase):
+    """Loading the compile-all page queues every missing chapter, so the work does not
+    depend on the page staying open."""
+
+    def setUp(self):
+        import tempfile
+        from reader.output import chapter_dir_path, write_chapters
+        self.hash = compute_hash(f"compile all {self._testMethodName}")
+        ProcessedBook.objects.create(
+            content_hash=self.hash, title="T", status="done", output_path="x",
+        )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        override = self.settings(OUTPUTS_DIR=tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.out_dir = Path(tmp.name) / self.hash
+        self.out_dir.mkdir()
+        self._chapter_dir_path = chapter_dir_path
+        self.write_chapters = write_chapters
+
+    def _make_chapters(self, count, compiled=()):
+        self.write_chapters(self.out_dir, [{"index": i, "title": f"C{i}"} for i in range(1, count + 1)])
+        for i in compiled:
+            compiled_dir = self._chapter_dir_path(self.out_dir, i, count) / "compiled"
+            compiled_dir.mkdir(parents=True)
+            (compiled_dir / "full.mp3").write_bytes(b"x")
+
+    def _load_page(self):
+        return self.client.get(reverse("reader:compile_all", args=[self.hash]))
+
+    def _fake(self, calls):
+        def run(content_hash, chapter=None):
+            calls.append(chapter)
+            return iter([sse("done")])
+        return run
+
+    def test_compile_all_enqueues_missing_chapters_in_order(self):
+        self._make_chapters(3, compiled=[2])
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+        self.assertEqual(calls, [1, 3])
+        self.assertIsNotNone(jobs.get(("compile", self.hash, 1)))
+        self.assertIsNone(jobs.get(("compile", self.hash, 2)))
+
+    def test_compile_all_twice_does_not_duplicate(self):
+        self._make_chapters(3, compiled=[2])
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+            self._load_page()
+        self.assertEqual(calls, [1, 3])
+
+    def test_compile_all_single_document_book_enqueues_one_job(self):
+        calls = []
+        with patch("reader.views.run_compile", side_effect=self._fake(calls)):
+            self._load_page()
+        self.assertEqual(calls, [None])
+        self.assertIsNotNone(jobs.get(("compile", self.hash, None)))
+
+
+class RunningJobsTest(TestCase):
+    """Running jobs are listed on the upload page and protect their book from deletion."""
+
+    def setUp(self):
+        self.hash = compute_hash(f"running jobs {self._testMethodName}")
+        self.book = ProcessedBook.objects.create(
+            content_hash=self.hash, title="Running Book", status="processing", output_path="x",
+        )
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)  # never leave a job blocked behind a failed test
+        override = self.settings(JOBS_INLINE=False)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def _gated(self):
+        def factory():
+            yield sse("parsing")
+            self.gate.wait(5)
+            yield sse("done")
+        return factory
+
+    def _finish(self, job):
+        import time
+        self.gate.set()
+        deadline = time.monotonic() + 5
+        while not job.finished and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(job.finished)
+
+    def test_upload_page_lists_running_jobs(self):
+        process = jobs.start(("process", self.hash), self._gated())
+        compile_job = jobs.start(("compile", self.hash, None), self._gated(), queued=True)
+        running = self.client.get(reverse("reader:upload")).context["running"]
+        self.assertCountEqual(
+            [(r["kind"], r["title"], r["url"]) for r in running],
+            [
+                ("process", "Running Book", reverse("reader:progress", args=[self.hash])),
+                ("compile", "Running Book", reverse("reader:compile", args=[self.hash])),
+            ],
+        )
+        self._finish(process)
+        self._finish(compile_job)
+        self.assertEqual(self.client.get(reverse("reader:upload")).context["running"], [])
+
+    def test_delete_is_refused_while_a_job_runs(self):
+        job = jobs.start(("process", self.hash), self._gated())
+        response = self.client.post(reverse("reader:delete", args=[self.hash]))
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(ProcessedBook.objects.filter(pk=self.book.pk).exists())
+        self._finish(job)
+        response = self.client.post(reverse("reader:delete", args=[self.hash]))
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProcessedBook.objects.filter(pk=self.book.pk).exists())
