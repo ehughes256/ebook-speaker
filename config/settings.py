@@ -68,6 +68,8 @@ OPENAI_MODEL = config("OPENAI_MODEL", default="gpt-5.4-mini")
 ELEVENLABS_API_KEY = config("ELEVENLABS_API_KEY", default="")
 # Narration model: "turbo" (faster, ignores mood/exaggeration) or "original".
 CHATTERBOX_MODEL = config("CHATTERBOX_MODEL", default="turbo")
+# "chatterbox" (variant picked by CHATTERBOX_MODEL) or "voxcpm2" (slower, follows mood tags).
+NARRATION_ENGINE = config("NARRATION_ENGINE", default="chatterbox")
 OUTPUTS_DIR = BASE_DIR / "outputs"
 
 # Run background jobs synchronously in the caller (tests only).

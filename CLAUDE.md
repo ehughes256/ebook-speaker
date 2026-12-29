@@ -25,6 +25,7 @@ createdb reader   # then set DB_NAME / DB_USER / DB_PASSWORD / DB_HOST / DB_PORT
 GPU-only dependencies (not in requirements.txt — install separately on the target machine):
 ```bash
 pip install qwen-tts torch chatterbox-tts
+pip install voxcpm   # only for NARRATION_ENGINE=voxcpm2
 pip install "setuptools<81"                  # see note below — required by chatterbox
 pip install flash-attn --no-build-isolation  # optional, improves Qwen TTS speed
 ```
@@ -236,6 +237,7 @@ second copy of the rule silently breaks whichever side is stale.
 - `OPENAI_API_KEY` — used by `reader/llm.py` (required)
 - `OPENAI_MODEL` — defaults to `gpt-5.4-mini`
 - `ELEVENLABS_API_KEY` — used by `reader/tts.py` (required to load; empty forces Qwen fallback)
+- `NARRATION_ENGINE` — `chatterbox` (default) or `voxcpm2`; `synthesize_line` dispatches on it. VoxCPM2 takes the mood tag as a text instruction (`(sad)...`), re-reads the reference WAV on every line, outputs 48 kHz (Chatterbox: 24 kHz) and runs without `torch.compile`
 - `CHATTERBOX_MODEL` — `turbo` (default) or `original`; the narration/cloning model `get_chatterbox_model` loads. Turbo is ~2x faster on the RTX A2000 but ignores `exaggeration`, so mood tags have no effect, and it rejects reference clips of 5s or less (a clear per-line error). `original` honors mood
 - `DB_ENGINE` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_HOST` / `DB_PORT` — PostgreSQL connection
 - `DEBUG` — defaults to **`False`**; set `DEBUG=True` in `.env` for local dev

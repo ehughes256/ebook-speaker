@@ -41,7 +41,7 @@ def _setup_output_dir(tmp_path, n_extra_lines=0):
     return out_dir
 
 
-def _mock_synthesize(text, ref_wav_path, exaggeration=0.5):
+def _mock_synthesize(text, ref_wav_path, exaggeration=0.5, mood=""):
     return np.zeros(12000, dtype=np.float32), 12000
 
 
@@ -49,7 +49,7 @@ def _mock_synthesize(text, ref_wav_path, exaggeration=0.5):
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_yields_done(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
@@ -60,7 +60,7 @@ def test_compile_yields_done(mock_model, mock_synth, mock_convert, tmp_path, set
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_yields_progress_per_line(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
@@ -71,7 +71,7 @@ def test_compile_yields_progress_per_line(mock_model, mock_synth, mock_convert, 
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_writes_numbered_wav_files(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
@@ -84,7 +84,7 @@ def test_compile_writes_numbered_wav_files(mock_model, mock_synth, mock_convert,
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_calls_synthesize_for_each_line(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
@@ -94,7 +94,7 @@ def test_compile_calls_synthesize_for_each_line(mock_model, mock_synth, mock_con
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_falls_back_to_narrator_for_missing_speaker_wav(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
@@ -104,7 +104,7 @@ def test_compile_falls_back_to_narrator_for_missing_speaker_wav(mock_model, mock
     assert any("done" in e for e in events)
 
 
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 @patch("reader.compile.synthesize_line", side_effect=RuntimeError("synthesis failed"))
 def test_compile_emits_warning_on_line_failure_and_continues(mock_synth, mock_model, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
@@ -119,7 +119,7 @@ def test_compile_emits_warning_on_line_failure_and_continues(mock_synth, mock_mo
 def test_compile_yields_error_when_chatterbox_model_unavailable(tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
-    with patch("reader.compile.get_chatterbox_model", side_effect=RuntimeError("No CUDA GPU available")):
+    with patch("reader.compile.load_narration_model", side_effect=RuntimeError("No CUDA GPU available")):
         events = list(run_compile(CONTENT_HASH))
     assert any("error" in e for e in events)
     assert not any("done" in e for e in events)
@@ -129,7 +129,7 @@ def test_compile_yields_error_when_narrator_wav_missing(tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
     (out_dir / "voices" / "narrator.wav").unlink()
-    with patch("reader.compile.get_chatterbox_model", return_value=MagicMock()):
+    with patch("reader.compile.load_narration_model", return_value=MagicMock()):
         events = list(run_compile(CONTENT_HASH))
     assert any("error" in e for e in events)
     assert not any("done" in e for e in events)
@@ -139,7 +139,7 @@ def test_compile_yields_error_when_narrator_wav_missing(tmp_path, settings):
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_convert_batch_called_once_for_remainder_under_10(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)  # 2 lines
@@ -150,7 +150,7 @@ def test_convert_batch_called_once_for_remainder_under_10(mock_model, mock_synth
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_convert_batch_triggered_mid_loop_at_10(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path, n_extra_lines=8)  # 2 + 8 = 10 lines exactly
@@ -161,7 +161,7 @@ def test_convert_batch_triggered_mid_loop_at_10(mock_model, mock_synth, mock_con
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_convert_batch_triggered_twice_for_12_lines(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path, n_extra_lines=10)  # 2 + 10 = 12 lines
@@ -173,7 +173,7 @@ def test_convert_batch_triggered_twice_for_12_lines(mock_model, mock_synth, mock
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_yields_converting_event_before_batch(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
@@ -185,7 +185,7 @@ def test_compile_yields_converting_event_before_batch(mock_model, mock_synth, mo
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_synthesizes_all_of_one_voice_before_switching(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
@@ -203,7 +203,7 @@ def test_compile_synthesizes_all_of_one_voice_before_switching(mock_model, mock_
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_numbers_batched_wavs_in_reading_order(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
@@ -221,7 +221,7 @@ def test_compile_numbers_batched_wavs_in_reading_order(mock_model, mock_synth, m
 
 @patch("reader.compile._convert_batch", return_value=[])
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_progress_counts_up_to_total(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     out_dir = _setup_output_dir(tmp_path)
@@ -378,7 +378,7 @@ def test_mood_exaggeration_newly_added_mood_maps_to_value():
 
 @patch("reader.compile._convert_to_mp3", side_effect=RuntimeError("ffmpeg blew up"))
 @patch("reader.compile.synthesize_line", side_effect=_mock_synthesize)
-@patch("reader.compile.get_chatterbox_model", return_value=MagicMock())
+@patch("reader.compile.load_narration_model", return_value=MagicMock())
 def test_compile_yields_warning_when_conversion_fails(mock_model, mock_synth, mock_convert, tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)  # 2 segments -> 2 wavs in the remainder batch
@@ -401,7 +401,7 @@ def test_compile_ffmpeg_missing_short_circuits_before_model(tmp_path, settings):
     settings.OUTPUTS_DIR = tmp_path
     _setup_output_dir(tmp_path)
     with patch("reader.compile.shutil.which", return_value=None):
-        with patch("reader.compile.get_chatterbox_model") as mock_model:
+        with patch("reader.compile.load_narration_model") as mock_model:
             events = list(run_compile(CONTENT_HASH))
     # Preflight must return before touching the (expensive) model.
     mock_model.assert_not_called()
